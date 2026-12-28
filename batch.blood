@@ -1,0 +1,183 @@
+namespace chromie
+
+// This inventory is intentionally distinct from the provider configuration.
+// All paths are local. Neither a job nor its replica can enroll itself.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct LocalJob {
+    id: u64,
+    source: str,
+    replica: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct LocalJobs {
+    version: u64,
+    min_free_bytes: u64,
+    repositories: std.Vec<LocalJob>,
+}
+
+fn local_jobs(root: str) -> LocalJobs needs { std.sys.Fs } fails { BackupError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$root/jobs.json", 1_048_576) ?? fail .Storage
+    let jobs = std.json.decode<LocalJobs>(bytes.to_str() ?? fail .InvalidStore) ?? fail .InvalidStore
+    if jobs.version != 1 || jobs.repositories.is_empty() { fail .InvalidStore }
+    let ids = std.Set.new<u64>()
+    let paths = std.Vec.new<str>()
+    paths.push("$root/")
+    for job in jobs.repositories {
+        if job.id == 0 || !ids.insert(job.id) { fail .InvalidStore }
+        if !normalized_root(job.source) { fail .UnsafePath }
+        paths.push("${job.source}/")
+        if job.replica is .Some(path) {
+            if !normalized_root(path) { fail .UnsafePath }
+            paths.push("$path/")
+        }
+    }
+    // With trailing slashes, a parent sorts immediately before its first
+    // descendant, including when another sibling shares its name prefix.
+    paths.sort()
+    for index in 1..paths.len() {
+        if paths[index].starts_with(paths[index - 1]) { fail .UnsafePath }
+    }
+    jobs
+}
+
+// Lock the existing directory itself on Linux. Replacing jobs.json cannot
+// split the lock, and a preview never has to create a lock file.
+fn batch_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { BackupError } {
+    checked_path(root)?
+    private_dir(root)?
+    let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow) ?? fail .Storage
+    errdefer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .Busy,
+        _ => fail .Storage,
+    }
+    move fd
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+enum JobStage { Store, Source, Capture, Checkpoint, Replica, Complete }
+
+// Only these fields cross the reporting boundary. Never serialize a LocalJob.
+@derive(std.Json)
+struct JobEvent {
+    run: str,
+    id: str,
+    dry_run: bool,
+    stage: JobStage = .Store,
+    error: Option<BackupError>,
+    changed: Option<bool>,
+    snapshot: u64 = 0,
+    checked_ns: i64 = 0,
+    frozen: bool = false,
+    missing: bool = false,
+    replicated: u64 = 0,
+    duration_ms: u64 = 0,
+    review: bool = false,
+}
+
+fn check_space(repo: str, minimum: u64) needs { std.sys.Process } fails { BackupError } {
+    let available = available_space(repo)?
+    if available == 0 || available < minimum { fail .LowSpace }
+}
+
+fn run_job(root: str, job: LocalJob, minimum: u64, mut event: JobEvent)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BackupError } {
+    let store = "$root/${job.id}"
+    let repo = "$store/repo.git"
+    checked_path(store)?
+    let lock = store_lock(store, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if read_state_file("$store/source")? != job.source { fail .InvalidStore }
+    private_dir(repo)?
+    let format = repo_format(repo, true)?
+    let previous = current_snapshot(repo, format)?
+    check_space(repo, minimum)?
+
+    event.stage = .Source
+    checked_path(job.source)?
+    if (repo_format(job.source, false) ?? fail .Source) != format { fail .Source }
+    verify_objects(job.source)?
+    event.stage = .Capture
+    let latest = if event.dry_run {
+        verify_objects(repo)?
+        let head = git_text(job.source, ["symbolic-ref", "HEAD"])?.trim()
+        if !head.starts_with("refs/heads/") { fail .Source }
+        let refs = read_refs(job.source, "refs/")?
+        event.changed = .Some(previous.head != head || previous.observed != refs)
+        previous
+    } else {
+        let result = capture_snapshot(repo, job.source, format)?
+        event.changed = .Some(previous.number != result.number)
+        result
+    }
+    event.snapshot = latest.number
+    event.frozen = latest.frozen
+    event.missing = latest.missing
+    if !event.dry_run {
+        event.stage = .Checkpoint
+        event.checked_ns = record_capture(store, latest.number)?
+    }
+
+    // A missing or unhealthy secondary must never block a primary capture.
+    event.stage = .Replica
+    let binding = replica_state(store, latest.number)?
+    if job.replica is .Some(target) {
+        let state = binding ?? fail .InvalidStore
+        if state.target != target { fail .InvalidStore }
+        checked_path(target)?
+        check_space("$target/repo.git", minimum)?
+        if event.dry_run {
+            let _ = verify_secondary(store, target, latest.number)?
+        } else {
+            event.replicated = sync_replica(store, latest, move state, .ReadNonBlockNoFollow)?
+        }
+    } else if binding is .Some(_) {
+        fail .InvalidStore
+    }
+    event.stage = .Complete
+}
+
+@derive(Copy, Eq)
+enum BatchMode { Capture, Preview, LogAlerts }
+
+fn run_batch(root: str, mode: BatchMode) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, AlertSink } {
+    let lock = try { batch_lock(root)? } catch {
+        error => return backup_failure(error),
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let jobs = local_jobs(root) ?? return fatal("invalid or unreadable local jobs")
+    let run = std.sys.Clock.wall().ns
+    let dry_run = mode == .Preview
+    let alerts = AlertState { issues: std.Map.new<str, Issue>() }
+    let code: u8 = 0
+    for job in jobs.repositories {
+        let start = std.sys.Clock.now()
+        let event = JobEvent { run: "$run", id: "${job.id}", dry_run, error: .None, changed: .None }
+        try { run_job(root, job, jobs.min_free_bytes, mut event)? } catch {
+            error => event.error = .Some(error),
+        }
+        event.duration_ms = (std.sys.Clock.now() - start) / 1_000_000
+        event.review = event.frozen || event.missing || event.error.is_some()
+        if event.review {
+            code = 2
+            if mode == .LogAlerts {
+                alerts.issues.insert(event.id.clone(), Issue {
+                    stage: event.stage, error: event.error, frozen: event.frozen, missing: event.missing,
+                })
+            }
+        }
+        if print_line(std.json.encode(event)) != 0 { return 3 }
+    }
+    if mode == .LogAlerts {
+        try { report_changes(root, alerts)? } catch {
+            AlertError.Delivery => return fatal("alert output failed"),
+            AlertError.State => return fatal("alert state unavailable"),
+        }
+    }
+    code
+}

@@ -242,6 +242,33 @@ fallback. Locks are advisory, so an outside writer can race the checks.
 This validates local Git transport only. A replica and its manifest can both
 be changed by the same account. Keep an independent copy of trusted manifests.
 
+### Local batch execution
+
+The [local runner](batch.blood) takes a nonblocking lock on the Linux
+root directory inode before reading the job list (up to 1 MiB). Keep
+the root mounted and stable. Replacing the list preserves the lock.
+The runner validates the full list before processing any jobs. For each
+positive, unique ID it locks the existing primary through capture and
+replication. Single-store commands contend on this same store lock.
+There is no automatic enrollment, mount detection or path rebinding.
+
+Check available space on each copy before updating it. A secondary
+failure cannot block the primary checkpoint. Every job emits a result
+with the run start time, ID, stage, elapsed milliseconds, review flags
+and an optional error code. Zero checkpoint or replica values indicate
+no successful update to that copy in this invocation. Use status for the
+last recorded times. An output failure stops the batch and leaves any
+completed writes intact.
+
+The optional [alert log](alerts.blood) compares each affected ID's stage,
+error code and review flags with the last successful log entry. A change
+emits aggregate counts, even when the number of affected IDs stays the same.
+One job can contribute to multiple counters. The log layer receives only
+these counts. Its acknowledgement is stored atomically after output.
+Interruption between output and acknowledgement can cause a duplicate.
+Dry runs and ordinary captures leave this state alone. A future live
+receiver will need its own acknowledgement file.
+
 ## One repository, one run
 
 1. **Capture**. Open a self-contained bare store with no alternates or shallow
@@ -331,6 +358,41 @@ contention before processing. Fatal errors take precedence. Dry runs
 label all results as plans and never count as verified backups.
 
 ## Recovery drill
+
+### Respond to an incident
+
+1. Pause the timer and any manual writers. Preserve the source, primary,
+   replica, checkpoints and logs separately. If compromise is suspected,
+   isolate the host and revoke exposed provider credentials from a trusted
+   machine. Keep suspect stores offline. Treat their Git configuration as
+   untrusted and use an isolated recovery host without credentials.
+2. Identify the affected ID, last successful capture and last confirmed
+   replica. Review the event stage and any `frozen` or `missing` flags.
+   Preserve pending pushes for reconciliation. Never clear state to make
+   an error disappear. When a disk fills, add capacity and preserve all
+   historical refs.
+3. Use a trusted, consistent copy of the whole primary store. Run
+   `chromie verify-local STORE` without the optional replica path if the
+   original mounts are unavailable. Compare against independently held
+   records. A clean integrity scan can include harmful commits.
+4. Run `chromie restore-local STORE NUMBER NEW_TARGET` for a known good
+   observation. With only the secondary, use
+   `chromie restore-replica REPLICA NEW_TARGET` and inspect earlier commits
+   reachable from its accepted refs. Check expected object IDs, tags and
+   representative files before choosing what to recover. Preserve both
+   histories if they diverged.
+5. Resolve the underlying issue and replace compromised credentials before
+   resuming. Recheck the enrolled paths, preview the batch and review the
+   first manual capture and replica verification. Recovery never authorizes
+   publishing or rewriting a source or replica.
+
+Retain every distinct observation. Take independent, versioned copies
+while writers are stopped, including each store's complete bare repository,
+lock file, binding and checkpoints. Preserve the replica with its own
+manifest. Keep credentials out of the archive. Test a restored copy in
+isolation before relying on that storage.
+
+### Inspect a manual Git restoration
 
 Stop scheduled writes and preserve the originals. Pick a trusted manifest
 from before the incident, using an independent copy when compromise is

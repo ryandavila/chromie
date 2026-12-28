@@ -9,8 +9,9 @@ to GitHub as usual.
 **Chromie can back up, replicate and restore local Git repositories.** It also
 validates configuration and plans backups from offline fixtures or the
 GitHub API. Running without arguments checks Git's version. Live discovery
-is unverified. GitHub fetch, Tangled replication and scheduling are still
-planned. Keep an independent backup while testing.
+is unverified. Hourly systemd examples cover local jobs only. GitHub fetch,
+Tangled replication and Discord delivery are still planned. Keep an
+independent backup while testing.
 
 ## Try a local recovery drill
 
@@ -83,8 +84,74 @@ directory in place. To list available numbers in a store, run
   `frozen` flags blocked promotion and `missing` flags retained refs absent
   from the source. Exit 3 means failure and 4 means lock contention.
 
+## Run several local backups
+
+`run-local ROOT [--dry-run | --log-alerts]` reads `ROOT/jobs.json` and processes each
+enrolled repository in order. Use a trusted, existing directory (0700)
+and a private file (0600) outside the checkout. This local-only list is
+separate from the provider configuration. For example,
+
+```json
+{
+  "version": 1,
+  "min_free_bytes": 1073741824,
+  "repositories": [
+    {"id": 42, "source": "/srv/sources/project", "replica": "/srv/replicas/42"},
+    {"id": 87, "source": "/srv/sources/other"}
+  ]
+}
+```
+
+First use `backup-local SOURCE ROOT/ID` for each job and
+`replicate-local ROOT/ID REPLICA` for any secondary. Use distinct,
+non-nested absolute paths for the root, sources and replicas. Include
+every bound replica. The batch will never create missing stores.
+
+Run `./chromie run-local /srv/stores --dry-run` to check the current
+copies and compare source refs without fetching or writing. Replace
+`/srv/stores` with your root. The preview reports existing snapshot flags
+and whether the source changed. Ancestry and promotion of new objects
+remain unknown until capture. Omit `--dry-run` to update the backups.
+
+Each stdout line is a JSON result for one ID. Exit 2 means at least one
+job needs review. Later jobs still run. Exit 3 means setup or output
+failed and 4 means a competing batch holds the root lock. A replica
+failure leaves the primary snapshot available. Retry with the same paths.
+
+`--log-alerts` runs the backups and writes a counts-only JSON summary to
+stderr when the set of issues changes. An affected count of zero means
+the current job list is clear. Repeats still exit 2. The runner saves
+the last reported issues in `ROOT/log-alerts.json`. A failed summary or
+state write exits 3 after the backup work. No webhook is contacted.
+
 See [DESIGN.md](DESIGN.md) for failure semantics and [ROADMAP.md](ROADMAP.md)
 for remaining validation.
+
+### Hourly local run
+
+The [service](systemd/chromie-local.service) and [timer](systemd/chromie-local.timer)
+are examples for Linux. They assume a dedicated `chromie` user and group,
+`/usr/local/bin/chromie`, read-only sources under `/srv/chromie/sources`
+and private writable roots `/srv/chromie/stores` and `/srv/chromie/replicas`.
+The service has no external network access. It treats any nonzero exit
+as a failed run so review conditions are visible in the journal.
+
+The timer runs hourly in UTC and requests one catch-up after downtime
+using [Persistent](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html#Persistent=).
+A catch-up cannot recover transient refs that vanished between observations.
+The service has a 50-minute deadline. Measure actual runs before choosing
+a production deadline. No units are installed by building or testing.
+
+To validate the examples without starting them, build the binary and run
+
+```sh
+units=$(mktemp -d)
+sed "s|^ExecStart=/usr/local/bin/chromie |ExecStart=$PWD/chromie |" \
+  systemd/chromie-local.service > "$units/chromie-local.service"
+cp systemd/chromie-local.timer "$units/"
+systemd-analyze verify --generators=no --man=no "$units"/chromie-local.*
+systemd-analyze calendar --iterations=3 '*-*-* *:00:00 UTC'
+```
 
 ## Try an offline plan
 

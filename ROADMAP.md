@@ -99,10 +99,32 @@ damaged objects and recovery after primary corruption.
 In a native drill after garbage collection, deleting one old history ref
 left `git fsck --full` clean. `verify-local` detected the loss and exited 3.
 
+The [local runner tests](batch_tests.blood) cover dry runs, lock contention,
+invalid job lists, partial failures, recovery and retries across stores.
+Enrollment is manual and file transport is the only enabled Git protocol.
+
+The [systemd examples](systemd/) passed static verification with systemd
+263 and a temporary executable path. The UTC schedule crossed New Year
+correctly. A manual drill used a stale checkpoint and four commits between
+runs. One catch-up restored all five reachable commits. Repeating it reused
+the same snapshot. A competing directory lock caused exit 4.
+
+The [alert tests](alerts_tests.blood) verify local deduplication, redaction,
+recovery and a rejected POST followed by a successful retry on loopback.
+The CLI only logs alerts locally.
+
+In a disposable [incident drill](DESIGN.md#respond-to-an-incident), a
+fast-forward deleted a file at snapshot 3. A rewind froze snapshot 4
+and left the secondary at 3. With the source and primary offline, a copy
+of the store restored snapshot 2. The secondary also retained the file
+in the parent commit. Both restorations passed full Git integrity checks.
+This tested recovery from a copy on the same machine.
+
 - Measure hourly run cost on deployment storage. Set a free-space floor
   and a schedule for the full history scan.
-- Test systemd units locally and simulate overlap, reboot, missed runs and
-  webhook failure. Check redaction and deduplication with a fake receiver.
-- Before deployment, rehearse independent recovery and document retention,
-  credential renewal and incident response. Obtain explicit authorization
-  separately for real notifications and service deployment.
+- Verify the service sandbox, timer persistence and reboot behavior on a
+  separately authorized host. Design isolated Discord delivery with a
+  protected URL, bounded retries and separate acknowledgements.
+- Rehearse recovery from independently administered storage without the
+  original service account. Obtain explicit authorization separately for
+  real notifications and service deployment.

@@ -1,0 +1,33 @@
+[Unit]
+Description=Capture enrolled local Git repositories with Chromie
+RequiresMountsFor=/srv/chromie/stores
+
+[Service]
+Type=oneshot
+User=chromie
+Group=chromie
+UMask=0077
+ExecStart=/usr/local/bin/chromie run-local /srv/chromie/stores --log-alerts
+TimeoutStartSec=50min
+TimeoutStopSec=30s
+KillMode=control-group
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+# Local Git file transport only. Keep source repositories read-only.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ReadWritePaths=/srv/chromie/stores -/srv/chromie/replicas
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0

@@ -1,0 +1,72 @@
+namespace chromie
+
+// Only stable conditions participate in deduplication. Run times, elapsed
+// times and new snapshot numbers would repeat the same alert every hour.
+@derive(std.Json, Copy, Eq)
+@std.Json(deny_unknown_fields)
+struct Issue {
+    stage: JobStage,
+    error: Option<BackupError>,
+    frozen: bool,
+    missing: bool,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+struct AlertState { issues: std.Map<str, Issue> }
+
+// A receiver gets counts only. Never pass job IDs, paths or raw diagnostics.
+@derive(std.Json, Copy, Eq)
+struct AlertSummary {
+    affected: u64,
+    failures: u64 = 0,
+    replica_failures: u64 = 0,
+    frozen: u64 = 0,
+    missing: u64 = 0,
+    low_space: u64 = 0,
+}
+
+@derive(Copy, Eq)
+enum AlertError { State, Delivery }
+
+service AlertSink {
+    fn deliver(summary: AlertSummary) fails { AlertError };
+}
+
+layer LogAlerts: AlertSink needs { std.sys.Stdio } {
+    fn deliver(summary: AlertSummary) fails { AlertError } {
+        let line = "{\"local_alert\":${std.json.encode(summary)}}\n"
+        std.sys.Stdio.write_err_bytes_no_sigpipe(line) ?? fail .Delivery
+    }
+}
+
+fn summarize_issues(state: AlertState) -> AlertSummary {
+    let result = AlertSummary { affected: state.issues.len() }
+    for id in state.issues.keys_view() {
+        let .Some(issue) = state.issues.get_view(id) else { continue }
+        if issue.frozen { result.frozen += 1 }
+        if issue.missing { result.missing += 1 }
+        if issue.error == .Some(BackupError.LowSpace) { result.low_space += 1 }
+        if issue.error.is_some() && issue.error != .Some(BackupError.Frozen) {
+            result.failures += 1
+            if issue.stage == .Replica { result.replica_failures += 1 }
+        }
+    }
+    result
+}
+
+// Called only after the batch completes, under the directory lock.
+// A failed delivery leaves the last acknowledgement untouched for retry.
+fn report_changes(root: str, current: AlertState)
+    needs { std.sys.Fs, AlertSink } fails { AlertError } {
+    let path = "$root/log-alerts.json"
+    if std.sys.Fs.exists(path) ?? fail .State {
+        let text = read_state_file(path) ?? fail .State
+        let previous = std.json.decode<AlertState>(text) ?? fail .State
+        if previous == current { return }
+    } else if current.issues.is_empty() {
+        return
+    }
+    AlertSink.deliver(summarize_issues(current))?
+    std.sys.write_text(path, std.json.encode(current)) ?? fail .State
+}

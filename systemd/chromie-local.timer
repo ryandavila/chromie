@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Chromie local backups hourly
+
+[Timer]
+OnCalendar=*-*-* *:00:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=chromie-local.service
+
+[Install]
+WantedBy=timers.target

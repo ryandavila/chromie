@@ -1,0 +1,136 @@
+namespace chromie
+
+bundle BatchHost = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, LogAlerts }
+
+fn setup_jobs(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, CommandError, BackupError } {
+    let jobs = "$root/stores"
+    std.sys.Fs.create_dir_mode(jobs, 0o700)?
+    for name in ["one", "two"] {
+        std.sys.Fs.create_dir_mode("$root/$name", 0o700)?
+        repositories("$root/$name")?
+    }
+    let _ = backup_local("$root/one/source", "$jobs/1")?
+    let _ = backup_local("$root/two/source", "$jobs/2")?
+    let _ = replicate_local("$jobs/2", "$root/secondary")?
+    let config = LocalJobs { version: 1, min_free_bytes: 0, repositories: [
+        LocalJob { id: 1, source: "$root/one/source", replica: .None },
+        LocalJob { id: 2, source: "$root/two/source", replica: .Some("$root/secondary") },
+    ] }
+    std.sys.write_text("$jobs/jobs.json", std.json.encode(config))?
+    jobs
+}
+
+test "one source offline leaves its checkpoint intact and the next job still replicates" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let jobs = setup_jobs(root)?
+        let before = read_state_file("$jobs/1/last-verified.json")?
+        std.sys.Fs.rename("$root/one/source", "$root/offline")?
+        let _ = local_git(root, "two/source", ["commit", "--allow-empty", "-m", "chromie-test-canary"])?
+        assert run_batch(jobs, .Capture) == 2
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains(root) && !out.contains("chromie-test-canary")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let lines = out.lines()
+        assert lines.len() == 2
+        let first = std.json.decode<JobEvent>(lines[0])?
+        let second = std.json.decode<JobEvent>(lines[1])?
+        assert first.id == "1" && first.stage == .Source && first.review
+        assert first.error == .Some(BackupError.Source)
+        assert second.id == "2" && second.stage == .Complete && !second.review
+        assert first.run == second.run && second.replicated == 2 && second.checked_ns > 0
+        assert read_state_file("$jobs/1/last-verified.json")? == before
+        assert verify_local("$jobs/2", .Some("$root/secondary"))?.replica_verified == 2
+        std.sys.Fs.rename("$root/offline", "$root/one/source")?
+        assert run_batch(jobs, .Capture) == 0
+    }
+}
+
+test "dry run reports source changes without updating checkpoints or refs" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let jobs = setup_jobs(root)?
+        let _ = local_git(root, "two/source", ["tag", "extra"])?
+        let before = read_state_file("$jobs/2/last-verified.json")?
+        let replica = read_state_file("$root/secondary/confirmed.json")?
+        assert run_batch(jobs, .Preview) == 0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        let event = std.json.decode<JobEvent>(lines[1])?
+        assert event.dry_run && event.changed == .Some(true)
+        assert event.checked_ns == 0 && event.replicated == 0 && event.snapshot == 1
+        assert read_state_file("$jobs/2/last-verified.json")? == before
+        assert read_state_file("$root/secondary/confirmed.json")? == replica
+        assert verify_local("$jobs/2", .Some("$root/secondary"))?.snapshots == 1
+    }
+}
+
+test "unavailable secondary preserves local progress and reconciles on retry" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let jobs = setup_jobs(root)?
+        std.sys.Fs.rename("$root/secondary", "$root/offline")?
+        let _ = local_git(root, "two/source", ["tag", "extra"])?
+        assert run_batch(jobs, .Capture) == 2
+        assert !std.sys.Fs.exists("$root/secondary")?
+        let status = local_status("$jobs/2", 0)?
+        assert status.snapshot == 2 && status.confirmed == 1 && status.behind
+        restore_local("$jobs/2", 2, "$root/restored")?
+        assert read_refs("$root/restored", "refs/")?.contains("tags/extra")
+        std.sys.Fs.rename("$root/offline", "$root/secondary")?
+        assert run_batch(jobs, .Capture) == 0
+        assert verify_local("$jobs/2", .Some("$root/secondary"))?.replica_verified == 2
+    }
+}
+
+test "directory lock survives config replacement and missing stores stay absent" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let jobs = setup_jobs(root)?
+        let config = read_state_file("$jobs/jobs.json")?
+        {
+            let lock = batch_lock(jobs)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.write_text("$jobs/jobs.json", config)?
+            assert run_batch(jobs, .Preview) == 4 && run_batch(jobs, .Capture) == 4
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        std.sys.Fs.rename("$jobs/1", "$root/offline")?
+        assert run_batch(jobs, .Capture) == 2
+        assert !std.sys.Fs.exists("$jobs/1")?
+    }
+}
+
+test "conflicting paths and duplicated IDs reject the whole batch before capture" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let jobs = setup_jobs(root)?
+        let before = read_state_file("$jobs/1/last-verified.json")?
+        let config = read_state_file("$jobs/jobs.json")?
+        for bad in [config.replace("/secondary", "/one/source/nested"),
+                    config.replace("/secondary", "/stores/other"), config.replace("/two/source", "/one/source"),
+                    config.replace("\"id\":2", "\"id\":1"), config.replace("source\"", "unexpected\"")] {
+            std.sys.write_text("$jobs/jobs.json", bad)?
+            assert run_batch(jobs, .Capture) == 3
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains(root)
+        assert read_state_file("$jobs/1/last-verified.json")? == before
+        let full = std.json.decode<LocalJobs>(config)?
+        full.min_free_bytes = std.u64.MAX
+        std.sys.write_text("$jobs/jobs.json", std.json.encode(full))?
+        assert run_batch(jobs, .Capture) == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("low_space")
+        assert read_state_file("$jobs/1/last-verified.json")? == before
+    }
+}

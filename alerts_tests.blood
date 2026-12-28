@@ -1,0 +1,143 @@
+namespace chromie
+
+test "local alerts suppress repeats, retain dry-run state and report a clear once" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let jobs = setup_jobs(root)?
+        let path = "$jobs/log-alerts.json"
+        assert run_batch(jobs, .LogAlerts) == 0
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Fs.rename("$root/one/source", "$root/offline")?
+        assert run_batch(jobs, .Capture) == 2
+        assert !std.sys.Fs.exists(path)?
+        assert run_batch(jobs, .LogAlerts) == 2
+        let first = std.sys.Stdio.Capture.stderr_text()?
+        assert first.trim() == r#"{"local_alert":{"affected":1,"failures":1,"replica_failures":0,"frozen":0,"missing":0,"low_space":0}}"#
+        let state = read_state_file(path)?
+        assert !state.contains(root)
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_batch(jobs, .LogAlerts) == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Fs.rename("$root/offline", "$root/one/source")?
+        assert run_batch(jobs, .Preview) == 0
+        assert read_state_file(path)? == state
+        assert run_batch(jobs, .LogAlerts) == 0
+        let cleared = std.sys.Stdio.Capture.stderr_text()?
+        assert cleared.contains("\"affected\":0")
+        assert run_batch(jobs, .LogAlerts) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == cleared
+        std.sys.Fs.rename("$root/one/source", "$root/offline")?
+        assert run_batch(jobs, .LogAlerts) == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "$cleared$first"
+    }
+}
+
+test "alert state damage is reported separately after completing backups" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let jobs = setup_jobs(root)?
+        std.sys.write_text("$jobs/log-alerts.json", "chromie-test-canary")?
+        let _ = local_git(root, "two/source", ["tag", "new"])?
+        assert run_batch(jobs, .LogAlerts) == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == "chromie: alert state unavailable\n"
+        assert verify_local("$jobs/2", .Some("$root/secondary"))?.replica_verified == 2
+    }
+}
+
+// No webhook URL or live sender exists. This test layer only posts a
+// counts-only body to a listener it just bound on the loopback interface.
+layer FakeWebhook(code: u16): AlertSink needs { std.sys.Net, std.sys.Process } {
+    fn deliver(summary: AlertSummary) fails { AlertError } {
+        receive_alert(std.json.encode(summary), code) ?? fail .Delivery
+    }
+}
+
+fn receive_alert(payload: str, code: u16)
+    needs { std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let listener = loopback()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let cmd = fixture("/usr/bin/curl", [
+        "--disable", "--silent", "--noproxy", "*", "--proto", "=http",
+        "--max-time", "1", "--header", "Content-Type: application/json", "--data-binary", "@-",
+        "--write-out", "%{response_code}", "http://127.0.0.1:$port/test",
+    ])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    try {
+        std.sys.IoChild.write_all(mut child, payload)?
+        std.sys.IoChild.close_stdin(mut child)
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let bytes = std.bytes.Bytes.new()
+        let expected = r#"{"affected":1,"failures":1,"replica_failures":1,"frozen":0,"missing":0,"low_space":0}"#
+        while bytes.len() < 4096 {
+            if std.sys.Net.recv_upto(peer, mut bytes, 4096 - bytes.len())? == 0 { break }
+            let text = bytes.to_str() ?? ""
+            if text.ends_with("\r\n\r\n$expected") { break }
+        }
+        let request = bytes.to_str() ?? ""
+        if !request.starts_with("POST /test HTTP/1.1\r\n") || !request.ends_with("\r\n\r\n$expected") {
+            fail std.sys.IoError { kind: .Invalid, path: "test payload" }
+        }
+        std.sys.Net.send(peer, "HTTP/1.1 $code Response\r\nContent-Length: 0\r\n\r\n")?
+    } catch {
+        err => {
+            std.sys.IoChild.abort(move child)
+            fail err
+        },
+    }
+    let result = std.sys.IoChild.close(move child)?
+    if result.stdout != "204" || result.status != (.Code { code: 0 }) {
+        fail std.sys.IoError { kind: .Invalid, path: "test receiver" }
+    }
+}
+
+@timeout(ms: 5000)
+test "webhook rejection leaves the old acknowledgement and a successful retry advances it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let current = AlertState { issues: std.Map.new<str, Issue>() }
+        current.issues.insert("chromie-test-canary", Issue {
+            stage: .Replica, error: .Some(.Push), frozen: false, missing: false,
+        })
+        let path = "$root/log-alerts.json"
+        let original = r#"{"issues":{}}"#
+        std.sys.write_text(path, original)?
+        provide { FakeWebhook(503) } {
+            assert (try report_changes(root, current)).err() == .Some(AlertError.Delivery)
+        }
+        assert read_state_file(path)? == original
+        provide { FakeWebhook(204) } { report_changes(root, current)? }
+        assert std.json.decode<AlertState>(read_state_file(path)?)? == current
+        provide { FakeWebhook(503) } { report_changes(root, current)? }
+    }
+}
+
+test "an equal count with a different affected ID triggers another summary" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let first = AlertState { issues: std.Map.new<str, Issue>() }
+        let next = AlertState { issues: std.Map.new<str, Issue>() }
+        let issue = Issue { stage: .Replica, error: .Some(.LowSpace), frozen: false, missing: true }
+        first.issues.insert("101", issue)
+        next.issues.insert("102", issue)
+        report_changes(dir.path(), first)?
+        report_changes(dir.path(), next)?
+        report_changes(dir.path(), next)?
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert !text.contains("101") && !text.contains("102")
+        let lines = text.lines()
+        assert lines.len() == 2 && lines[0] == lines[1]
+        assert lines[0].contains("\"low_space\":1")
+        assert lines[0].contains("\"replica_failures\":1")
+    }
+}

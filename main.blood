@@ -46,7 +46,7 @@ fn fatal(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 fn print_line(line: str) -> u8 needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out("$line\n")?; 0 } catch {
+    try { std.sys.Stdio.write_out_no_sigpipe("$line\n")?; 0 } catch {
         std.sys.IoError { .. } => fatal("cannot write output"),
     }
 }
@@ -84,7 +84,7 @@ fn input_failure(error: InputError) -> u8 needs { std.sys.Stdio } {
 }
 
 fn offline(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let usage = "usage: chromie [check-config CONFIG | plan CONFIG INVENTORY | plan-github CONFIG TOKEN_FILE | backup-local SOURCE STORE | status-local STORE [MIN_FREE_BYTES] | verify-local STORE [REPLICA] | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET]"
+    let usage = "usage: chromie [check-config CONFIG | plan CONFIG INVENTORY | plan-github CONFIG TOKEN_FILE | run-local ROOT [--dry-run | --log-alerts] | backup-local SOURCE STORE | status-local STORE [MIN_FREE_BYTES] | verify-local STORE [REPLICA] | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET]"
     if args.len == 1 && args[0] == "--help" { return print_line(usage) }
     let planning = args.len == 3 && args[0] == "plan"
     if !planning && (args.len != 2 || args[0] != "check-config") { return fatal(usage) }
@@ -113,6 +113,16 @@ fn print_plan(plan: Plan) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let args = std.os.args()
     if args.is_empty() { return probe(git_version_command()) }
+    if args[0] == "run-local" && (args.len() == 2 || args.len() == 3) {
+        let mode: BatchMode = if args.len() == 2 { .Capture } else {
+            match args[2] {
+                "--dry-run" => .Preview,
+                "--log-alerts" => .LogAlerts,
+                _ => return fatal("invalid run-local option"),
+            }
+        }
+        provide { LogAlerts } { return run_batch(args[1], mode) }
+    }
     if args.len() == 3 && args[0] == "plan-github" {
         let LockedConfig { fd, config } = try { locked_config(args[1])? } catch {
             error => return input_failure(error),
@@ -183,6 +193,7 @@ fn backup_failure(error: BackupError) -> u8 needs { std.sys.Stdio } {
         .Integrity => "integrity check failed",
         .Transaction => "ref transaction failed; check the store before retrying",
         .Storage => "storage operation failed",
+        .LowSpace => "insufficient free space",
         .UnknownSnapshot => "snapshot not found",
         .ReplicaChanged => "replica refs changed; manual review required",
         .Push => "replication unconfirmed; retry to reconcile",

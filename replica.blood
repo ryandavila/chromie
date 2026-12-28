@@ -139,9 +139,18 @@ fn replicate_local(store: str, target: str) -> u64
     let latest = latest_verified(repo)?
     if latest.frozen { fail .Frozen }
     let state = prepare_replica(store, target, latest)?
+    sync_replica(store, latest, move state, .ReadWriteCreateNoFollow)?
+}
+
+// The caller holds the primary lock through capture and publication.
+fn sync_replica(store: str, latest: Snapshot, move state: ReplicaState, how: std.sys.OpenHow) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BackupError } {
+    if latest.frozen { fail .Frozen }
+    let repo = "$store/repo.git"
+    let target = state.target.clone()
     let remote = "$target/repo.git"
     private_dir(remote)?
-    let remote_lock = store_lock(target, .ReadWriteCreateNoFollow)?
+    let remote_lock = store_lock(target, how)?
     defer std.sys.Fs.close_quiet(move remote_lock)
     if repo_format(remote, true)? != latest.format { fail .InvalidStore }
     verify_objects(remote)?

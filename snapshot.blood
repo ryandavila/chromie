@@ -122,12 +122,18 @@ fn backup_local(source: str, store: str) -> Snapshot
     defer std.sys.Fs.close_quiet(move lock)
     prepare_store(store, source, format)?
     let result = capture_snapshot("$store/repo.git", source, format)?
+    let _ = record_capture(store, result.number)?
+    result
+}
+
+fn record_capture(store: str, number: u64) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
     // A failed checkpoint write never rolls back a verified Git transaction.
     // An unchanged retry can refresh this timestamp without a new snapshot.
     let checked = std.sys.Clock.wall().ns
-    let checkpoint = std.json.encode(Checkpoint { snapshot: result.number, checked_ns: checked })
+    let checkpoint = std.json.encode(Checkpoint { snapshot: number, checked_ns: checked })
     std.sys.write_text("$store/last-verified.json", "$checkpoint\n") ?? fail .Storage
-    result
+    checked
 }
 
 fn capture_snapshot(repo: str, source: str, format: str) -> Snapshot

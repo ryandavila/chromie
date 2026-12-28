@@ -1,8 +1,9 @@
 namespace chromie
 
 // Commands in this module operate on trusted local Git directories only.
-@derive(Eq, Copy)
-enum BackupError { UnsafePath, InvalidStore, Source, Capture, Integrity, Transaction, Busy, Storage, UnknownSnapshot, ReplicaChanged, Push, Frozen }
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "snake_case")
+enum BackupError { UnsafePath, InvalidStore, Source, Capture, Integrity, Transaction, Busy, Storage, LowSpace, UnknownSnapshot, ReplicaChanged, Push, Frozen }
 
 fn backup_command(dir: str, args: [str]) -> std.sys.Command {
     let cmd = std.sys.command("/usr/bin/git")

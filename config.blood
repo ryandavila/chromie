@@ -73,13 +73,17 @@ fn valid_destination(url: str) -> bool {
     true
 }
 
+fn normalized_root(root: str) -> bool {
+    if !root.starts_with("/") || root == "/" || std.path.normalize(root) != root { return false }
+    for i in 0..root.len() {
+        if root.byte(i) < 32 || root.byte(i) == 127 { return false }
+    }
+    true
+}
+
 fn validate_config(config: Config) fails { ConfigError } {
     if !valid_owner(config.owner) { fail .InvalidOwner }
-    let root = config.storage_root
-    if !root.starts_with("/") || root == "/" || std.path.normalize(root) != root { fail .InvalidRoot }
-    for i in 0..root.len() {
-        if root.byte(i) < 32 || root.byte(i) == 127 { fail .InvalidRoot }
-    }
+    if !normalized_root(config.storage_root) { fail .InvalidRoot }
     if config.include is .Some(names) { check_rules(config.owner, names)? }
     check_rules(config.owner, config.exclude)?
 
