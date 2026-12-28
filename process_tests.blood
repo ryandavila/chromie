@@ -24,12 +24,29 @@ test "missing executable is distinct from a nonzero exit" {
     }
 }
 
-test "probe failures discard sensitive output on both streams" {
+fn check_probe_failure(cmd: std.sys.Command, reason: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let status = probe(cmd)
+    let stdout = std.sys.Stdio.Capture.stdout_text()?
+    let stderr = std.sys.Stdio.Capture.stderr_text()?
+    assert status == 1
+    assert stdout.is_empty()
+    assert !stderr.contains("chromie-test-canary")
+    assert stderr == "chromie: Git probe failed: $reason\n"
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+test "probe failures discard sensitive arguments, paths and both child streams" {
     provide { std.sys.SystemProcess, std.sys.Stdio.Capture } {
-        let cmd = fixture("/bin/sh", ["-c", "echo secret; echo secret >&2; exit 23"])
-        assert probe(cmd) == 1
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "chromie: Git probe failed: exit code 23\n"
+        let missing = fixture("/proc/self/chromie-test-canary", [])
+        check_probe_failure(missing, "executable not found")?
+        let prelude = "echo chromie-test-canary; echo chromie-test-canary >&2"
+        check_probe_failure(fixture("/bin/sh", ["-c", "$prelude; exit 23"]), "exit code 23")?
+        check_probe_failure(fixture("/bin/sh", ["-c", "$prelude; printf '\\377'"]), "invalid output")?
+        check_probe_failure(fixture("/bin/sh", ["-c", "$prelude; head -c 4097 /dev/zero"]), "output limit exceeded")?
+        let stalled = fixture("/bin/sh", ["-c", "$prelude; exec sleep 10"])
+        std.sys.timeout(mut stalled, 100_000_000)
+        check_probe_failure(stalled, "timed out")?
     }
 }
 

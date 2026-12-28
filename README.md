@@ -41,6 +41,22 @@ blood build chromie.main -o ./chromie
 ./chromie
 ```
 
+The [Git integration tests](git_tests.blood) create temporary repositories,
+allow only local file transport and use synthetic identities. They check
+atomic fetches, rejected ref transactions and restoration after the source
+goes offline. Run them again without cached verdicts with
+`BLOOD_NO_VERDICT_CACHE=1 blood test git_tests.blood`.
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test storage_tests.blood` to repeat the
+[storage tests](storage_tests.blood). They use temporary files and a separate
+lock holder. Blood service layers let the tests fail just the rename or the
+directory flush while other operations use the real filesystem.
+
+The [HTTP tests](http_tests.blood) need permission to bind IPv4 loopback
+and a system curl at `/usr/bin/curl` (tested with 8.24.0). Blood serves
+synthetic responses on ephemeral ports. Only the tests invoke curl.
+Run them with `BLOOD_NO_VERDICT_CACHE=1 blood test http_tests.blood`.
+
 ## Reading the probe
 
 In [main.blood](main.blood), the command builder has no host effects, so

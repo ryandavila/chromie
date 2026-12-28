@@ -1,7 +1,7 @@
 # Chromie roadmap
 
-The Git probe and subprocess checks are complete. Review [the design](DESIGN.md) before starting
-the engine. Each milestone ends with reproducible tests, native execution
+The next milestone is offline inventory and planning. Review [the design](DESIGN.md)
+before starting the engine. Each milestone ends with reproducible tests, native execution
 and a short record of limitations. Use synthetic data and disposable local
 repositories unless a specific live operation has been authorized.
 
@@ -11,34 +11,31 @@ The pinned compiler checks, lints, tests and builds the package. Running the
 binary prints Git's version. A unit test checks arguments and the five-second
 budget.
 
-## 1. Blood 0.0.25 feasibility — in progress
+## 1. Blood 0.0.25 feasibility — complete for offline development
 
-Step 1.1 passed on Linux. Native tests cover literal arguments, a restricted
-environment, EOF on stdin, both capture limits, malformed stdout, sanitized
-failures and timeouts. A descendant in the child's process group released
-its lock after timeout. Detached processes remain outside that guarantee.
-Writing to child stdin still needs a separate probe before ref transactions.
-Next, exercise Git with disposable repositories.
+**Decision.** Continue with pinned Blood and native Git. Proceed to the
+offline planner using the [draft version 1 schema](DESIGN.md#proposed-version-1-configuration).
+Keep provider access disabled. Recheck these probes before toolchain upgrades.
 
-Build small independent probes, one change at a time. The installed guides
-and `blood show` identify these candidates. Passing requires observed
-behavior on Linux, including the native build.
+| Area | Linux result | Evidence and limits |
+| --- | --- | --- |
+| Processes | Pass | [Subprocess tests](process_tests.blood) cover literal arguments, isolated environment, nonzero exits, signals, spawn failures and bounded output on both streams. [Git tests](git_tests.blood) send ref transactions through stdin. |
+| Timeouts | Pass | Stalled children expire even with closed pipes. A descendant in the same process group releases its lock. Detached processes remain untested. |
+| JSON | Pass | [Typed fixtures](config_tests.blood) preserve 64-bit IDs, reject ambiguous configuration and accept extra API metadata. |
+| Filesystem | Pass | [Storage tests](storage_tests.blood) distinguish rename and directory sync failures, contend across processes and recover after killing a staged writer. Power loss and the deployment mount remain untested. |
+| HTTP | Pass on loopback | [HTTP tests](http_tests.blood) exercise synthetic credentials on stdin, pagination, 401, 403, 429, 5xx, timeouts, disconnects, response limits and cross-origin isolation. The fixture handles one next link. |
+| Errors | Pass | An offline source leaves its old refs intact. The next fetch succeeds and the test batch returns 2, then 0 on clean retry. Native probe failures return 1. Neither captured stream exposed planted markers. |
+| Testing | Pass | Blood service layers inject failures. Native tests use disposable files, Git repositories and local sockets. A restore after garbage collection matched every ref and sample file and passed `git fsck --full`. |
 
-| Area | Experiment and exit criterion |
-| --- | --- |
-| Processes | Pass literal arguments, stdin and a restricted environment. Distinguish success, nonzero exit and spawn failure. Bound both streams and reject truncated or invalid data. |
-| Timeouts | Expire a stalled child and a child with descendants. Verify elapsed bounds, process cleanup, lock release and a successful next run. Check the interaction of capture limits with deadlines. |
-| JSON | Round-trip typed fixtures with `std.json`. Reject malformed, duplicate, unsafe or missing config fields. Tolerate extra API fields and preserve large numeric IDs exactly. |
-| Filesystem | Use temporary directories, `std.sys.Fs.write` and `Fs.lock`. Prove contention across two processes, recovery after a killed writer and preservation of old state on failed replacement. |
-| HTTP | Use a loopback fixture with fake credentials. Exercise pagination, 401, 403, 429, 5xx, redirects, stalled and oversized responses. Demonstrate bounded failure and no cross-origin credential forwarding. |
-| Errors | Use typed failures to isolate one failed repository while processing the next. Check exit codes and scan all output for a planted secret, including native failure paths. |
-| Testing | Replace services in deterministic Blood tests, then repeat critical cases against real temporary files and local Git. Show cleanup on failure and repeatability without personal Git settings or network access. |
-
-**Decision before continuing.** Record pass, limitation or blocker for each
-row. Reduce failures to minimal examples and check the pinned source before
-adding dependencies. Review a production HTTPS transport with verified TLS,
-private input and timeouts. Blood's own TLS is excluded from production
-while its [upstream warning](https://github.com/anomalyco/blood#readme) applies.
+**HTTPS recommendation.** Evaluate system curl as the production API
+client while the [Blood TLS warning](https://github.com/anomalyco/blood#readme)
+applies. In a separate manual check, curl 8.24.0 connected to a temporary
+OpenSSL server over a private Unix socket. It rejected an untrusted
+certificate and a trusted certificate for the wrong hostname (both exit 60).
+It returned HTTP 200 for the matching hostname with explicit trust.
+This tested [curl certificate checks](https://curl.se/docs/sslcerts.html)
+in isolation. The Blood client, homelab trust store and real providers
+still need verification before live use.
 
 ## 2. Offline inventory and planning
 

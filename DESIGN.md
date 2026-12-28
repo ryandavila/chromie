@@ -38,11 +38,9 @@ it without the service account. Never give Chromie permission to expire it.
 1. Take one nonblocking exclusive lock on a stable file in the private state
    directory for the entire run, including manual runs. Confirm the expected
    persistent mount and free space. Fail closed on missing storage.
-2. Validate a versioned JSON file outside the checkout. Proposed fields are
-   owner, absolute storage root, optional include list, exclude list and
-   mappings keyed by numeric GitHub repository ID. Each mapping pins the
-   expected full name and one manually verified private HTTPS knot URL with
-   the **repository** DID. Keep real mappings out of source control.
+2. Validate the versioned JSON configuration outside the checkout. Keep real
+   mappings out of source control. Each one pins the expected full name and
+   a manually verified private HTTPS knot URL with the **repository** DID.
 3. Verify the authenticated GitHub identity. Page through
    [GET /user/repos](https://docs.github.com/en/rest/repos/repos#list-repositories-for-the-authenticated-user)
    with `affiliation=owner` and `visibility=all`. Accept pagination only on the
@@ -50,8 +48,9 @@ it without the service account. Never give Chromie permission to expire it.
    conflicting entries. Incomplete discovery stops the run without mutations.
    A complete response still only covers repositories visible to the token.
 4. Match exact full names. Exclusion wins. Omitted include selects all owned
-   repositories, an empty list selects none. Report newly visible, unmapped
-   repositories for review even outside the allowlist unless excluded.
+   repositories, an empty list selects none and explicit null is invalid.
+   Report newly visible, unmapped repositories for review even outside the
+   allowlist unless excluded.
    Skip unmapped entries. Flag missing configured sources, renames, transfers
    and name reuse. Never rebind IDs, infer deletion or remove stored data.
 5. Reject duplicate destinations, unexpected hosts, credentials in URLs,
@@ -66,6 +65,32 @@ remote refs and fetch into isolated temporary storage for ancestry checks.
 It must leave backups, checkpoints and remotes unchanged, skip Discord and
 report unknown checks honestly. A credential helper may renew its own session.
 Use fixtures for offline work.
+
+### Proposed version 1 configuration
+
+The [typed fixture](config_tests.blood) defines the draft contract for the
+offline planner. The executable does not read it yet. Reject unknown or
+duplicate fields at both levels. Only `include` may be omitted.
+
+| Field | Value |
+| --- | --- |
+| `version` | Integer `1` |
+| `owner` | One personal GitHub login |
+| `storage_root` | Normalized absolute Linux path other than `/`, without control characters |
+| `include` | Optional array of exact `owner/name` strings |
+| `exclude` | Array of exact `owner/name` strings, possibly empty |
+| `mappings` | Array of objects with `id`, `full_name` and `destination` |
+
+Use a positive JSON integer for the GitHub repository ID and decode it
+directly to `u64`. Keep IDs, full names and destinations unique. Require the
+configured owner in every name. Reject case-only duplicates within a rule
+list or the mapping list. If both rule lists contain the same name, exclude it.
+
+For this draft, destinations must use `https://knot1.tangled.sh/` followed by
+a [PLC identifier](https://web.plc.directory/spec/did-plc). A valid string
+does not establish identity or privacy. Likewise, path validation cannot
+confirm a mount or detect symlinks. Check these separately before writes.
+Keep authentication and webhook secrets entirely outside this schema.
 
 ## Credentials and transport
 
@@ -98,11 +123,22 @@ Use fixtures for offline work.
   out or execute fetched code. Keep secrets out of arguments, repository
   URLs, config JSON, logs and crash reports. Treat the Discord URL as a secret.
 - **HTTP**. Blood's [maintainers](https://github.com/anomalyco/blood#readme)
-  warn against production use of its current TLS and cryptography. Test Blood
-  HTTP on loopback with fake data. Evaluate a system TLS client such as curl
-  for API and webhook HTTPS with protected input, certificate verification,
-  no redirects and bounded responses. Native Git handles Git HTTPS. No new
-  dependency is approved or required by the probe.
+  warn against production use of its current TLS and cryptography. The
+  [loopback tests](http_tests.blood) use Blood's standard TCP service for
+  the fixture and [system curl](https://curl.se/docs/manpage.html) for the
+  client. This avoids adding Blood's separate HTTP package while evaluating
+  the proposed transport. Native Git handles Git HTTPS.
+
+For GitHub, the proposed curl client would require HTTPS, certificate and
+hostname verification, no redirects, a fixed API origin and an isolated
+environment. Pass the authorization header on stdin, never in arguments.
+Reconstruct the next request from validated pagination fields. The tests
+use one synthetic next link, a 1 KiB body limit and plain HTTP on loopback.
+Before production, validate real multi-relation Link headers, bound headers
+and body separately, reject malformed UTF-8 before text conversion and repeat
+certificate checks through the integrated client on the deployment host.
+A Discord webhook needs a separate design for keeping
+the entire URL private. The executable has no curl dependency today.
 
 ## One repository, one run
 
@@ -151,6 +187,25 @@ Use fixtures for offline work.
    the remote checkpoint. If the reply was lost, reconcile the recorded
    intended map on the next run before retrying. Never roll back a verified
    local capture because the remote failed.
+
+## Checkpoint and lock files
+
+Keep `run.lock` separate from replaceable state. Replacing a locked file
+would let another process lock its new inode. In a trusted private directory,
+open the lock with `ReadWriteCreateNoFollow` and mode `0600`. Check the open
+descriptor for a regular file, one link and no group or other access. Take
+`ExclusiveNonBlocking` and hold the descriptor until all work ends. Treat
+`WouldBlock` as contention and other failures as unsafe setup. Never unlink
+the lock to recover from a crash. The kernel releases it on last close.
+The final-component check assumes trusted ancestors and a verified mount.
+
+For checkpoints, the [Linux probe](storage_tests.blood) stages a private
+sibling with `std.sys.AtomicFile` and calls `commit_durable_staged` with
+`.Stable`. A failed rename leaves the prior checkpoint intact. If the parent
+directory flush fails after rename, the replacement is visible but may not
+survive a crash. Stop processing that repository and reconcile its checkpoint
+with verified manifests and refs before retrying. Never treat leftover
+staging files as committed state.
 
 ## Operations and failure handling
 

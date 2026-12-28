@@ -1,0 +1,208 @@
+namespace chromie
+
+// Never inherit the developer's Git identity, helpers, hooks or transports.
+fn local_command(root: str, repo: str, args: std.Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = std.path.join(root, repo)
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=$root",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=file",
+        "GIT_CEILING_DIRECTORIES=$root",
+    ])
+    for setting in ["core.hooksPath=/dev/null", "credential.helper=",
+                    "user.name=Fixture", "user.email=fixture@example.invalid"] {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, setting)
+    }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    cmd
+}
+
+fn local_git(root: str, repo: str, args: std.Vec<str>) -> str needs { std.sys.Process } fails { CommandError } {
+    run_text(local_command(root, repo, args), 16_384)?
+}
+
+fn repositories(root: str) needs { std.sys.Process, std.sys.Fs } fails { CommandError, std.sys.IoError } {
+    let _ = local_git(root, ".", ["init", "-b", "main", "source"])?
+    let _ = local_git(root, ".", ["init", "--bare", "-b", "main", "backup.git"])?
+    std.sys.write_text(std.path.join(root, "source/sample.txt"), "original\n")?
+    let _ = local_git(root, "source", ["add", "sample.txt"])?
+    let _ = local_git(root, "source", ["commit", "-m", "first"])?
+    let _ = local_git(root, "source", ["branch", "release/one"])?
+    let _ = local_git(root, "source", ["tag", "light"])?
+    let _ = local_git(root, "source", ["tag", "-a", "v1", "-m", "annotated"])?
+}
+
+fn fetch_incoming(root: str, run: str) needs { std.sys.Process } fails { CommandError } {
+    let _ = local_git(root, "backup.git", [
+        "fetch", "--atomic", "--no-tags", "--no-recurse-submodules", "../source",
+        "refs/heads/*:refs/incoming/$run/heads/*",
+        "refs/tags/*:refs/incoming/$run/tags/*",
+    ])?
+}
+
+// Model the repository boundary only. A failed Git command leaves a gap
+// in coverage. Unexpected process failures still reach the caller.
+fn fetch_batch(roots: [str], run: str) -> u8
+    needs { std.sys.Process, std.sys.Stdio } fails { CommandError } {
+    let status: u8 = 0
+    for root in roots {
+        try {
+            fetch_incoming(root, run)?
+        } catch {
+            CommandError.Exited { code } => {
+                std.sys.Stdio.eprintln("fetch failed: Git exit code $code")
+                status = 2
+            },
+            _ => ?,
+        }
+    }
+    status
+}
+
+fn ref_map(root: str, repo: str) -> str needs { std.sys.Process } fails { CommandError } {
+    local_git(root, repo, ["for-each-ref", "--format=%(refname) %(objectname)"])?
+}
+
+test "Git batch preserves a failed backup, fetches the next and reports incomplete coverage" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let first = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move first)?
+        let second = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move second)?
+        let roots = [first.path(), second.path()]
+        for root in roots { repositories(root)? }
+        fetch_incoming(first.path(), "001")?
+        let before = ref_map(first.path(), "backup.git")?
+        std.sys.Fs.rename(first.join("source"), first.join("offline"))?
+
+        assert fetch_batch(roots, "002")? == 2
+        assert ref_map(first.path(), "backup.git")? == before
+        let expected = ref_map(second.path(), "source")?.replace("refs/", "refs/incoming/002/")
+        assert ref_map(second.path(), "backup.git")? == expected
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "fetch failed: Git exit code 128\n"
+
+        std.sys.Fs.rename(first.join("offline"), first.join("source"))?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert fetch_batch(roots, "003")? == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "Git fetch preserves branch and tag IDs only under incoming refs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        assert local_git(root, "backup.git", ["rev-parse", "--is-bare-repository"])? == "true\n"
+        let expected = ref_map(root, "source")?
+        assert expected.lines().len() == 4
+        fetch_incoming(root, "001")?
+        assert ref_map(root, "backup.git")? == expected.replace("refs/", "refs/incoming/001/")
+        assert local_git(root, "backup.git", ["cat-file", "-t", "refs/incoming/001/tags/v1"])? == "tag\n"
+        let _ = local_git(root, "backup.git", ["fsck", "--full"])?
+    }
+}
+
+test "Git rejects an atomic fetch without partial refs and can retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        fetch_incoming(root, "001")?
+        let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "second"])?
+
+        // Block one tag destination while the new branch tips could still be written.
+        let _ = local_git(root, "backup.git", [
+            "update-ref", "refs/incoming/002/tags/v1/block", "refs/incoming/001/heads/main",
+        ])?
+        let before = ref_map(root, "backup.git")?
+        let rejected = try fetch_incoming(root, "002")
+        assert rejected.err() is .Some(CommandError.Exited { .. })
+        assert ref_map(root, "backup.git")? == before
+
+        fetch_incoming(root, "003")?
+        let expected = ref_map(root, "source")?.replace("refs/", "refs/incoming/003/")
+        assert ref_map(root, "backup.git")? == "$before$expected"
+        let _ = local_git(root, "backup.git", ["fsck", "--full"])?
+    }
+}
+
+// Probe Git's stdin transaction protocol with synthetic refs only.
+fn ref_transaction(root: str, input: str) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = local_command(root, "backup.git", ["update-ref", "--stdin"])
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd)?
+    try {
+        std.sys.PipeChild.write_all(mut child, input)?
+    } catch {
+        err => {
+            std.sys.PipeChild.abort(move child)
+            fail err
+        },
+    }
+    let output = std.sys.PipeChild.close(move child)?
+    output.status
+}
+
+test "Git history transaction rejects a duplicate snapshot without partial writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        fetch_incoming(root, "001")?
+        let tip = local_git(root, "source", ["rev-parse", "HEAD"])?.trim()
+        let create = "create refs/history/001/heads/main $tip\n"
+        assert ref_transaction(root, create)? == .Code { code: 0 }
+        let before = ref_map(root, "backup.git")?
+        let conflict = "create refs/history/002/heads/main $tip\n$create"
+        let status = ref_transaction(root, conflict)?
+        assert status is .Code { .. }
+        assert status != .Code { code: 0 }
+        assert ref_map(root, "backup.git")? == before
+    }
+}
+
+test "Git restores a file and exact refs from history with the source offline" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let original = ref_map(root, "source")?
+        fetch_incoming(root, "001")?
+        let _ = local_git(root, "backup.git", ["fsck", "--full"])?
+
+        // Only the create-only history refs should keep this snapshot reachable.
+        let batch = local_git(root, "backup.git", [
+            "for-each-ref", "refs/incoming/001/",
+            "--format=create refs/history/001/%(refname:strip=3) %(objectname)%0adelete %(refname) %(objectname)",
+        ])?
+        assert ref_transaction(root, batch)? == .Code { code: 0 }
+        let snapshot = original.replace("refs/", "refs/history/001/")
+        assert ref_map(root, "backup.git")? == snapshot
+
+        std.sys.Fs.rename(dir.join("source"), dir.join("offline"))?
+        let failed = try fetch_incoming(root, "002")
+        assert failed.err() is .Some(CommandError.Exited { .. })
+        let _ = local_git(root, "backup.git", ["gc"])?
+        assert ref_map(root, "backup.git")? == snapshot
+
+        let _ = local_git(root, ".", ["init", "--bare", "-b", "main", "restored.git"])?
+        let _ = local_git(root, "restored.git", [
+            "fetch", "--no-tags", "--no-recurse-submodules", "../backup.git",
+            "refs/history/001/heads/*:refs/heads/*",
+            "refs/history/001/tags/*:refs/tags/*",
+        ])?
+        let _ = local_git(root, "restored.git", ["fsck", "--full"])?
+        assert ref_map(root, "restored.git")? == original
+        assert local_git(root, "restored.git", ["show", "main:sample.txt"])? == "original\n"
+    }
+}
