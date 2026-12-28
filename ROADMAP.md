@@ -1,6 +1,6 @@
 # Chromie roadmap
 
-The next milestone is replication to disposable local remotes. Review
+Local replication is verified. Provider testing requires separate authorization. Review
 [the design](DESIGN.md) first. Each milestone ends with reproducible tests, native execution
 and a short record of limitations. Use synthetic data and disposable local
 repositories unless a specific live operation has been authorized.
@@ -57,13 +57,13 @@ Native drills verified SHA-1 and SHA-256 stores across separate processes.
 Real power loss, sustained disk exhaustion and deployment storage remain
 untested. Local commands use explicit paths independent of the planner.
 
-## 4. Replication and recovery with local remotes
+## 4. Replication and recovery with local remotes — complete
 
-- Push only approved refs to a second disposable bare repository. Verify no
-  internal refs escape. Exercise divergence, unsupported atomic push, object
-  format mismatch, concurrent change, rejection and a lost acknowledgement.
-- Prove safe retry, independent timestamps and continued local capture during
-  remote failure. Restore using only the replica and its saved manifest.
+[Replica tests](replica_tests.blood) cover explicit ref selection, drift,
+rejection, unsupported atomic push, changed object format, redirection,
+unconfirmed publication and retry after additional local progress.
+The native recovery drill verified the secondary after garbage collection
+with both source and primary offline. Only the accepted map is replicated.
 
 ## 5. Provider validation under separate authorization
 

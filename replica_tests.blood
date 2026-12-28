@@ -1,0 +1,189 @@
+namespace chromie
+
+fn seed_replica(root: str) -> Snapshot
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CommandError, std.sys.IoError, BackupError } {
+    repositories(root)?
+    let snapshot = backup_local("$root/source", "$root/store")?
+    let _ = replicate_local("$root/store", "$root/secondary")?
+    snapshot
+}
+
+fn advance_fixture(root: str) -> Snapshot
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CommandError, BackupError } {
+    let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "advance"])?
+    let _ = local_git(root, "source", ["tag", "next"])?
+    backup_local("$root/source", "$root/store")?
+}
+
+test "replica contains only accepted refs and retains deleted upstream tips" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let first = seed_replica(root)?
+        let remote = "$root/secondary/repo.git"
+        assert replica_refs(remote)? == first.accepted
+        assert ref_map(root, "source")? == ref_map(root, "secondary/repo.git")?
+        let _ = local_git(root, "source", ["branch", "-d", "release/one"])?
+        let _ = local_git(root, "source", ["tag", "-d", "light"])?
+        let second = advance_fixture(root)?
+        assert second.missing && !second.frozen
+        let local_time = read_state_file("$root/store/last-verified.json")?
+        assert replicate_local("$root/store", "$root/secondary")? == 2
+        assert replica_refs(remote)? == second.accepted
+        assert replicate_local("$root/store", "$root/secondary")? == 2
+        assert read_state_file("$root/store/last-verified.json")? == local_time
+        let changed = try replicate_local("$root/store", "$root/other")
+        assert changed.err() == .Some(BackupError.InvalidStore)
+        assert !std.sys.Fs.exists("$root/other")?
+    }
+}
+
+test "replica refuses existing paths, URLs and frozen snapshots" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let _ = backup_local("$root/source", "$root/store")?
+        for destination in ["https://example.invalid/repo", "$root/backup.git", "$root/source/copy", "$root/store/copy"] {
+            let result = try replicate_local("$root/store", destination)
+            assert result.err() == .Some(BackupError.UnsafePath)
+        }
+        let _ = local_git(root, "source", ["tag", "-fa", "v1", "-m", "replaced"])?
+        let _ = backup_local("$root/source", "$root/store")?
+        let frozen = try replicate_local("$root/store", "$root/secondary")
+        assert frozen.err() == .Some(BackupError.Frozen)
+        assert !std.sys.Fs.exists("$root/secondary")?
+    }
+}
+
+test "replica refuses drift and catches a change between planning and push" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let first = seed_replica(root)?
+        let second = advance_fixture(root)?
+        let remote = "$root/secondary/repo.git"
+        let _ = local_git(root, "secondary/repo.git", ["branch", "unexpected", "main"])?
+        let changed = replica_refs(remote)?
+        let raced = try push_accepted("$root/store/repo.git", remote, first.accepted, second)
+        assert raced.err() == .Some(BackupError.ReplicaChanged)
+        let retry = try replicate_local("$root/store", "$root/secondary")
+        assert retry.err() == .Some(BackupError.ReplicaChanged)
+        assert replica_refs(remote)? == changed
+    }
+}
+
+test "replica rejects non-atomic servers and retries without partial writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let first = seed_replica(root)?
+        let second = advance_fixture(root)?
+        let _ = local_git(root, "secondary/repo.git", ["config", "receive.advertiseAtomic", "false"])?
+        let failed = try replicate_local("$root/store", "$root/secondary")
+        assert failed.err() == .Some(BackupError.Push)
+        assert replica_refs("$root/secondary/repo.git")? == first.accepted
+        let _ = local_git(root, "secondary/repo.git", ["config", "receive.advertiseAtomic", "true"])?
+        let obstruction = "$root/secondary/repo.git/refs/heads/main.lock"
+        std.sys.write_text(obstruction, "fixture")?
+        let rejected = try replicate_local("$root/store", "$root/secondary")
+        assert rejected.err() == .Some(BackupError.Push)
+        assert replica_refs("$root/secondary/repo.git")? == first.accepted
+        std.sys.Fs.remove(obstruction)?
+        assert replicate_local("$root/store", "$root/secondary")? == 2
+        assert replica_refs("$root/secondary/repo.git")? == second.accepted
+    }
+}
+
+test "replica reconciles an unacknowledged push after more local progress" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = seed_replica(root)?
+        let second = advance_fixture(root)?
+        let file = "$root/secondary/confirmed.json"
+        std.sys.Fs.rename(file, "$root/old")?
+        std.sys.Fs.create_dir_mode(file, 0o700)?
+        let lost = try replicate_local("$root/store", "$root/secondary")
+        assert lost.err() == .Some(BackupError.Storage)
+        assert replica_refs("$root/secondary/repo.git")? == second.accepted
+        let state = std.json.decode<ReplicaState>(read_state_file("$root/store/replica.json")?)?
+        assert state.confirmed == 1 && state.pending == 2
+        std.sys.Fs.rename("$root/secondary", "$root/unavailable")?
+        let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "third"])?
+        let third = backup_local("$root/source", "$root/store")?
+        let unavailable = try replicate_local("$root/store", "$root/secondary")
+        assert unavailable.is_err()
+        assert !std.sys.Fs.exists("$root/secondary")?
+        std.sys.Fs.rename("$root/unavailable", "$root/secondary")?
+        std.sys.Fs.rename(file, "$root/obstruction")?
+        assert replicate_local("$root/store", "$root/secondary")? == 3
+        let confirmed = std.json.decode<ReplicaManifest>(read_state_file(file)?)?
+        assert confirmed.number == 3 && confirmed.refs == third.accepted
+    }
+}
+
+test "replica refuses sender URL rewrites and incompatible object formats" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let first = seed_replica(root)?
+        let _ = advance_fixture(root)?
+        let remote = "$root/secondary/repo.git"
+        let _ = local_git(root, "store/repo.git", ["config", "url.$root/backup.git.pushInsteadOf", remote.clone()])?
+        let refused = try replicate_local("$root/store", "$root/secondary")
+        assert refused.err() == .Some(BackupError.InvalidStore)
+        assert ref_map(root, "backup.git")? == ""
+        assert replica_refs(remote)? == first.accepted
+        std.sys.Fs.rename(remote, "$root/original.git")?
+        std.sys.Fs.create_dir_mode(remote, 0o700)?
+        init_bare(remote, "sha256")?
+        let mismatch = try replicate_local("$root/store", "$root/secondary")
+        assert mismatch.err() == .Some(BackupError.InvalidStore)
+        assert replica_refs(remote)?.is_empty()
+    }
+}
+
+test "replica alone recovers accepted refs and sample file after primary loss" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = seed_replica(root)?
+        let _ = local_git(root, "source", ["tag", "-d", "light"])?
+        let second = advance_fixture(root)?
+        let _ = replicate_local("$root/store", "$root/secondary")?
+        std.sys.Fs.rename("$root/source", "$root/offline")?
+        std.sys.Fs.rename("$root/store", "$root/unavailable")?
+        let _ = local_git(root, "secondary/repo.git", ["gc"])?
+        assert restore_replica("$root/secondary", "$root/restored")? == 2
+        assert read_refs("$root/restored", "refs/")? == second.accepted
+        assert second.accepted != second.observed
+        assert local_git(root, "restored", ["show", "HEAD:sample.txt"])? == "original\n"
+        assert local_git(root, "restored", ["cat-file", "-t", "refs/tags/v1"])? == "tag\n"
+        let _ = local_git(root, "restored", ["fsck", "--full"])?
+        let existing = try restore_replica("$root/secondary", "$root/restored")
+        assert existing.err() == .Some(BackupError.UnsafePath)
+    }
+}
+
+test "replica recovery refuses unconfirmed changes before creating a target" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = seed_replica(root)?
+        let _ = local_git(root, "secondary/repo.git", ["tag", "-d", "light"])?
+        let changed = try restore_replica("$root/secondary", "$root/restored")
+        assert changed.err() == .Some(BackupError.ReplicaChanged)
+        assert !std.sys.Fs.exists("$root/restored")?
+        let rejected = try replicate_local("$root/store", "$root/secondary")
+        assert rejected.err() == .Some(BackupError.ReplicaChanged)
+    }
+}

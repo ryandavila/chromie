@@ -1,7 +1,7 @@
 # Chromie design
 
-Local snapshot capture, recovery, configuration validation and offline
-planning are implemented. Provider access and replication are proposed.
+Local snapshot capture, replication, recovery, configuration validation
+and offline planning are implemented. Provider access is proposed.
 
 ## What survives a bad sync?
 
@@ -198,6 +198,28 @@ Git commands have a 120-second deadline. Ref listings and manifests must
 fit in 8 MiB each. The source's symbolic HEAD is recorded even if unborn.
 Manual edits, power loss and disk damage can still require intervention.
 Use a separate copy for independent recovery.
+
+### Local replication
+
+The [replication command](replica.blood) accepts a fresh absolute path
+outside the source and primary store. Use trusted private directories and
+give Chromie exclusive write access. It locks the primary and secondary
+in that order. The primary's `replica.json` binds the path and records the
+confirmed and pending snapshot numbers. The secondary's `confirmed.json`
+holds its own verified time, exact accepted refs, HEAD and object format.
+Protect both files as private metadata.
+
+The sender checks both repositories, compares the replica to the last
+confirmed baseline, and checks ancestry before any write. It records the
+intended snapshot before sending explicit object IDs via `git push --atomic`.
+Afterward it rereads the replica and requires full fsck before confirming.
+If interrupted, retry with the same paths. An exact pending match can be
+confirmed without resending. An unchanged baseline permits another attempt.
+Anything else requires manual inspection. There is no force or non-atomic
+fallback. Locks are advisory, so an outside writer can race the checks.
+
+This validates local Git transport only. A replica and its manifest can both
+be changed by the same account. Keep an independent copy of trusted manifests.
 
 ## One repository, one run
 

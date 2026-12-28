@@ -16,25 +16,53 @@ fn restore_local(store: str, number: u64, target: str)
     let oid = snapshot_oid(repo, "snapshots/$number")?
     if oid.is_empty() { fail .UnknownSnapshot }
     let snapshot = load_snapshot(repo, oid)?
-    if snapshot.number != number || snapshot.format != format || !snapshot.head.starts_with("refs/heads/") {
-        fail .Integrity
-    }
-    let _ = git_text(repo, ["check-ref-format", snapshot.head.clone()]) ?? fail .Integrity
+    if snapshot.number != number || snapshot.format != format { fail .Integrity }
+    restore_tree(repo, target, snapshot.observed, snapshot.head, format, "refs/history/$number/")?
+}
+
+fn confirmed_replica(replica: str) -> ReplicaManifest
+    needs { std.sys.Process, std.sys.Fs } fails { BackupError } {
+    let repo = "$replica/repo.git"
+    private_dir(repo)?
+    let file = read_state_file("$replica/confirmed.json")?
+    let manifest = std.json.decode<ReplicaManifest>(file) ?? fail .Integrity
+    if manifest.number == 0 || manifest.format != repo_format(repo, true)? { fail .Integrity }
+    verify_objects(repo)?
+    if replica_refs(repo)? != manifest.refs { fail .ReplicaChanged }
+    manifest
+}
+
+fn restore_replica(replica: str, target: str) -> u64
+    needs { std.sys.Process, std.sys.Fs } fails { BackupError } {
+    checked_path(replica)?
+    checked_path(target)?
+    if !separate_paths(replica, target) || (std.sys.Fs.exists(target) ?? true) { fail .UnsafePath }
+    private_dir("$replica/repo.git")?
+    let lock = store_lock(replica)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let manifest = confirmed_replica(replica)?
+    restore_tree("$replica/repo.git", target, manifest.refs, manifest.head, manifest.format, "refs/")?
+    manifest.number
+}
+
+fn restore_tree(repo: str, target: str, expected: std.Map<str, str>, head: str, format: str, prefix: str)
+    needs { std.sys.Process, std.sys.Fs } fails { BackupError } {
+    if !head.starts_with("refs/heads/") { fail .Integrity }
+    let _ = git_text(repo, ["check-ref-format", head.clone()]) ?? fail .Integrity
 
     // mkdir is exclusive. A later failure can leave an incomplete private
     // directory, but cannot overwrite a previous restore or an existing clone.
     std.sys.Fs.create_dir_mode(target, 0o700) ?? fail .Storage
     init_bare(target, format)?
-    if !snapshot.observed.is_empty() {
+    if !expected.is_empty() {
         let _ = git_text(target, [
             "fetch", "--atomic", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
-            "--no-recurse-submodules", "--", repo,
-            "refs/history/$number/heads/*:refs/heads/*",
-            "refs/history/$number/tags/*:refs/tags/*",
+            "--no-recurse-submodules", "--", repo.clone(),
+            "${prefix}heads/*:refs/heads/*", "${prefix}tags/*:refs/tags/*",
         ])?
     }
-    let _ = git_text(target, ["symbolic-ref", "HEAD", snapshot.head.clone()])?
+    let _ = git_text(target, ["symbolic-ref", "HEAD", head.clone()])?
     verify_objects(target)?
-    if read_refs(target, "refs/")? != snapshot.observed ||
-        git_text(target, ["symbolic-ref", "HEAD"])?.trim() != snapshot.head { fail .Integrity }
+    if read_refs(target, "refs/")? != expected ||
+        git_text(target, ["symbolic-ref", "HEAD"])?.trim() != head { fail .Integrity }
 }

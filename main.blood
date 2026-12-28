@@ -54,7 +54,7 @@ fn print_line(line: str) -> u8 needs { std.sys.Stdio } {
 // Lock the input descriptor throughout offline work. No state directory
 // or lock file needs to exist for these read-only commands.
 fn offline(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let usage = "usage: chromie [check-config CONFIG | plan CONFIG INVENTORY | backup-local SOURCE STORE | restore-local STORE NUMBER TARGET]"
+    let usage = "usage: chromie [check-config CONFIG | plan CONFIG INVENTORY | backup-local SOURCE STORE | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET]"
     if args.len == 1 && args[0] == "--help" { return print_line(usage) }
     let planning = args.len == 3 && args[0] == "plan"
     if !planning && (args.len != 2 || args[0] != "check-config") { return fatal(usage) }
@@ -93,6 +93,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys
     let args = std.os.args()
     if args.is_empty() { return probe(git_version_command()) }
     if args.len() == 3 && args[0] == "backup-local" { return run_backup(args[1], args[2]) }
+    if args.len() == 3 && args[0] == "replicate-local" {
+        let number = try { replicate_local(args[1], args[2])? } catch {
+            error => return backup_failure(error),
+        }
+        return print_line("{\"replicated\":$number}")
+    }
+    if args.len() == 3 && args[0] == "restore-replica" {
+        let number = try { restore_replica(args[1], args[2])? } catch {
+            error => return backup_failure(error),
+        }
+        return print_line("{\"restored_replica\":$number}")
+    }
     if args.len() == 4 && args[0] == "restore-local" {
         let number = std.num.parse_u64(args[2]) ?? return fatal("invalid snapshot number")
         if number == 0 { return fatal("invalid snapshot number") }
@@ -118,7 +130,14 @@ fn backup_failure(error: BackupError) -> u8 needs { std.sys.Stdio } {
         .Transaction => "ref transaction failed; check the store before retrying",
         .Storage => "storage operation failed",
         .UnknownSnapshot => "snapshot not found",
+        .ReplicaChanged => "replica refs changed; manual review required",
+        .Push => "replication unconfirmed; retry to reconcile",
+        .Frozen => "snapshot promotion frozen; manual review required",
         .Busy => "backup store in use",
+    }
+    if error == .ReplicaChanged || error == .Frozen {
+        std.sys.Stdio.eprintln("chromie: $reason")
+        return 2
     }
     fatal(reason)
 }

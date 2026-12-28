@@ -1,0 +1,166 @@
+namespace chromie
+
+// Snapshot numbers index immutable manifests in the primary store. Zero
+// means no confirmed copy or no pending attempt, respectively.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ReplicaState {
+    target: str,
+    confirmed: u64,
+    pending: u64,
+    checked_ns: i64,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+struct ReplicaManifest {
+    number: u64,
+    format: str,
+    head: str,
+    refs: std.Map<str, str>,
+    checked_ns: i64,
+}
+
+fn latest_verified(repo: str) -> Snapshot needs { std.sys.Process, std.sys.Fs } fails { BackupError } {
+    private_dir(repo)?
+    let format = repo_format(repo, true)?
+    verify_objects(repo)?
+    let latest = load_snapshot(repo, snapshot_oid(repo, "latest")?)?
+    if latest.format != format || latest.accepted != read_refs(repo, "refs/")? { fail .Integrity }
+    latest
+}
+
+fn read_state_file(path: str) -> str needs { std.sys.Fs } fails { BackupError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8_388_608) ?? fail .Storage
+    bytes.to_str() ?? fail .Integrity
+}
+
+fn save_replica_state(store: str, state: ReplicaState) needs { std.sys.Fs } fails { BackupError } {
+    std.sys.write_text("$store/replica.json", std.json.encode(state)) ?? fail .Storage
+}
+
+fn prepare_replica(store: str, target: str, format: str)
+    -> ReplicaState needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    let path = "$store/replica.json"
+    if std.sys.Fs.exists(path) ?? fail .Storage {
+        let state = std.json.decode<ReplicaState>(read_state_file(path)?) ?? fail .Integrity
+        if state.target != target { fail .InvalidStore }
+        return state
+    }
+    // Never adopt a pre-existing destination, even when it appears empty.
+    if std.sys.Fs.exists(target) ?? true { fail .UnsafePath }
+    std.sys.Fs.create_dir_mode(target, 0o700) ?? fail .Storage
+    std.sys.Fs.create_dir_mode("$target/repo.git", 0o700) ?? fail .Storage
+    init_bare("$target/repo.git", format)?
+    let state = ReplicaState { target: target.clone(), confirmed: 0, pending: 0, checked_ns: 0 }
+    save_replica_state(store, state)?
+    state
+}
+
+fn replica_refs(repo: str) -> std.Map<str, str> needs { std.sys.Process } fails { BackupError } {
+    let refs = read_refs(repo, "refs/")?
+    let all = git_text(repo, ["for-each-ref", "--format=%(objectname) %(symref)"])?
+    if all.lines().len() != refs.len() { fail .ReplicaChanged }
+    for line in all.lines() {
+        if !valid_oid(line.trim()) { fail .ReplicaChanged }
+    }
+    refs
+}
+
+fn push_accepted(repo: str, target: str, baseline: std.Map<str, str>, snapshot: Snapshot)
+    needs { std.sys.Process } fails { BackupError } {
+    // Check every remote tip, including retained branches absent upstream.
+    for name in baseline.keys_view() {
+        let old = baseline.get(name) ?? fail .Integrity
+        let new = snapshot.accepted.get(name) ?? fail .ReplicaChanged
+        if old == new { continue }
+        if !name.starts_with("heads/") || !is_ancestor(repo, old, new)? { fail .ReplicaChanged }
+    }
+    if baseline == snapshot.accepted { return }
+    // An absolute path can still be redirected by a repository-local URL
+    // rewrite. Chromie-created sender stores need no transport settings.
+    let keys = git_text(repo, ["config", "--local", "--includes", "--name-only", "--list"])?
+    for key in keys.lines() {
+        if key.starts_with("url.") || key.starts_with("remote.") || key.starts_with("push.")
+            || key.starts_with("include") || key.starts_with("protocol.") { fail .InvalidStore }
+    }
+    let cmd = backup_command(repo, [
+        "push", "--atomic", "--no-force", "--no-follow-tags", "--recurse-submodules=no",
+        "--no-signed", "--quiet", "--", target.clone(),
+    ])
+    for name in snapshot.accepted.keys_view() {
+        let oid = snapshot.accepted.get(name) ?? fail .Integrity
+        if baseline.lookup(name) == .Some(oid.clone()) { continue }
+        // Pin source objects to the verified map. Never push a wildcard.
+        std.sys.arg(mut cmd, "$oid:refs/$name")
+    }
+    if replica_refs(target)? != baseline { fail .ReplicaChanged }
+    let _ = run_text(cmd, 65_536) ?? fail .Push
+}
+
+fn replica_snapshot(repo: str, number: u64) -> Snapshot needs { std.sys.Process } fails { BackupError } {
+    let snapshot = load_snapshot(repo, snapshot_oid(repo, "snapshots/$number")?)?
+    if snapshot.number != number || snapshot.frozen { fail .Integrity }
+    snapshot
+}
+
+fn confirm_replica(store: str, mut state: ReplicaState, snapshot: Snapshot)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BackupError } {
+    let target = state.target
+    let remote = "$target/repo.git"
+    verify_objects(remote)?
+    if replica_refs(remote)? != snapshot.accepted { fail .ReplicaChanged }
+    let checked = std.sys.Clock.wall().ns
+    let manifest = ReplicaManifest {
+        number: snapshot.number, format: snapshot.format.clone(), head: snapshot.head.clone(),
+        refs: snapshot.accepted.clone(), checked_ns: checked,
+    }
+    // The secondary must be recoverable without access to the primary.
+    std.sys.write_text("$target/confirmed.json", std.json.encode(manifest)) ?? fail .Storage
+    state.confirmed = snapshot.number
+    state.pending = 0
+    state.checked_ns = checked
+    save_replica_state(store, state)?
+}
+
+fn replicate_local(store: str, target: str) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BackupError } {
+    checked_path(store)?
+    checked_path(target)?
+    if !separate_paths(store, target) { fail .UnsafePath }
+    private_dir("$store/repo.git")?
+    let lock = store_lock(store)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let source = read_state_file("$store/source")?
+    if !separate_paths(source, target) { fail .UnsafePath }
+    let repo = "$store/repo.git"
+    let latest = latest_verified(repo)?
+    if latest.frozen { fail .Frozen }
+    let state = prepare_replica(store, target, latest.format)?
+    let remote = "$target/repo.git"
+    private_dir(remote)?
+    let remote_lock = store_lock(target)?
+    defer std.sys.Fs.close_quiet(move remote_lock)
+    if repo_format(remote, true)? != latest.format { fail .InvalidStore }
+    verify_objects(remote)?
+    let actual = replica_refs(remote)?
+    if state.confirmed > latest.number || state.pending > latest.number
+        || (state.pending != 0 && state.pending <= state.confirmed) { fail .Integrity }
+    if state.pending != 0 {
+        let pending = replica_snapshot(repo, state.pending)?
+        if actual == pending.accepted {
+            confirm_replica(store, mut state, pending)?
+            if pending.number == latest.number { return pending.number }
+        }
+    }
+    let baseline = std.Map.new<str, str>()
+    if state.confirmed != 0 { baseline = replica_snapshot(repo, state.confirmed)?.accepted }
+    if actual != baseline { fail .ReplicaChanged }
+    if actual != latest.accepted {
+        state.pending = latest.number
+        save_replica_state(store, state)?
+        push_accepted(repo, remote, baseline, latest)?
+    }
+    confirm_replica(store, mut state, latest)?
+    latest.number
+}
