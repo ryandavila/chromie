@@ -117,11 +117,14 @@ correctly. A manual drill used a stale checkpoint and four commits between
 runs. One catch-up restored all five reachable commits. Repeating it reused
 the same snapshot. A competing directory lock caused exit 4.
 
-The [timer drill](scripts/drill-systemd.sh) passed under the systemd 255 user
-manager. A missing source failed the service with exit 2 and left the old
-checkpoint intact. The scheduled run and a missed event caught up to
-snapshots 2 and 3. Both restorations matched the source and passed full fsck.
-This exercised a stopped timer without rebooting.
+The [timer drill](scripts/drill-systemd.sh) exercised both the user and
+system managers on systemd 255. Under the dedicated `chromie` account,
+the sandbox kept the source directory read-only and both stores writable.
+The capability bounding set was empty and `NoNewPrivileges` was active.
+A missing source returned 2 without advancing the checkpoint. The scheduled
+run replicated snapshot 2 and cleared the alert. Restarting the timer after
+a missed event replicated snapshot 3. Both restored repositories passed
+full fsck and matched the source refs.
 
 The [alert tests](alerts_tests.blood) verify local deduplication, redaction,
 recovery and a rejected POST followed by a successful retry on loopback.
@@ -136,8 +139,8 @@ This tested recovery from a copy on the same machine.
 
 - Measure hourly run cost on deployment storage. Set a free-space floor
   and a schedule for the full history scan.
-- Run the [system drill](README.md#rehearse-a-scheduled-recovery) under
-  the dedicated account. Verify reboot recovery separately.
+- Verify persistent catch-up across an authorized host reboot. The
+  [system drill](README.md#rehearse-a-scheduled-recovery) stops only the timer.
 - Design isolated Discord delivery with a protected URL, bounded retries
   and separate acknowledgements.
 - Rehearse recovery from independently administered storage without the
