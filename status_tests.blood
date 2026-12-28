@@ -1,0 +1,61 @@
+namespace chromie
+
+test "status treats missed checks, clock regression and unknown time as stale" {
+    assert !stale_check(1, 7_200_000_000_000)
+    assert stale_check(1, 7_200_000_000_001)
+    assert stale_check(2, 1)
+    assert stale_check(0, 1)
+    assert stale_check(std.i64.MIN, std.i64.MAX)
+}
+
+test "status reports recorded progress with the replica offline and never refreshes it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let store = "$root/store"
+        let _ = seed_replica(root)?
+        let first = local_status(store, 0)?
+        assert first.snapshot == 1 && first.replica_configured && first.confirmed == 1
+        assert !first.review && !first.replica_stale
+        let _ = advance_fixture(root)?
+        std.sys.Fs.rename("$root/secondary", "$root/offline")?
+        let before = read_state_file("$store/last-verified.json")?
+        let state = read_state_file("$store/replica.json")?
+        let second = local_status(store, std.u64.MAX)?
+        assert second.snapshot == 2 && second.behind && second.review && second.low_space
+        assert second.confirmed == 1 && second.replica_checked_ns == first.replica_checked_ns
+        assert !std.json.encode(second).contains(root)
+        assert before == read_state_file("$store/last-verified.json")?
+        assert state == read_state_file("$store/replica.json")?
+    }
+}
+
+test "status requires an existing lock and a matching latest checkpoint" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let store = "$root/store"
+        repositories(root)?
+        let _ = backup_local("$root/source", store)?
+        let first = local_status(store, 0)?
+        assert !first.replica_configured && !first.review
+        let path = "$store/last-verified.json"
+        let previous = read_state_file(path)?
+        let _ = advance_fixture(root)?
+        std.sys.write_text(path, previous)?
+        let status = local_status(store, 0)?
+        assert status.review && status.stale && status.checked_ns == 0
+        std.sys.Fs.rename(path, "$root/old")?
+        assert local_status(store, 0)?.stale
+        {
+            let lock = store_lock(store, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move lock)
+            assert (try local_status(store, 0)).err() == .Some(BackupError.Busy)
+        }
+        std.sys.Fs.rename("$store/run.lock", "$root/lock")?
+        assert (try local_status(store, 0)).err() == .Some(BackupError.Storage)
+        assert !std.sys.Fs.exists("$store/run.lock")?
+    }
+}

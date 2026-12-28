@@ -10,7 +10,7 @@ fn restore_local(store: str, number: u64, target: str)
     let repo = "$store/repo.git"
     private_dir(store)?
     private_dir(repo)?
-    let lock = store_lock(store)?
+    let lock = store_lock(store, .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
     let format = repo_format(repo, true)?
     let oid = snapshot_oid(repo, "snapshots/$number")?
@@ -38,7 +38,7 @@ fn restore_replica(replica: str, target: str) -> u64
     checked_path(target)?
     if !separate_paths(replica, target) || (std.sys.Fs.exists(target) ?? true) { fail .UnsafePath }
     private_dir("$replica/repo.git")?
-    let lock = store_lock(replica)?
+    let lock = store_lock(replica, .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
     let manifest = confirmed_replica(replica)?
     restore_tree("$replica/repo.git", target, manifest.refs, manifest.head, manifest.format, "refs/")?

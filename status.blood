@@ -1,0 +1,78 @@
+namespace chromie
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+struct Checkpoint { snapshot: u64, checked_ns: i64 }
+
+@derive(std.Json, Copy)
+struct LocalStatus {
+    snapshot: u64,
+    checked_ns: i64,
+    stale: bool,
+    frozen: bool,
+    missing: bool,
+    replica_configured: bool,
+    confirmed: u64,
+    pending: u64,
+    replica_checked_ns: i64,
+    replica_stale: bool,
+    behind: bool,
+    available_bytes: u64,
+    low_space: bool,
+    review: bool,
+}
+
+// Two missed hourly checks or a clock that moved backwards require review.
+fn stale_check(checked: i64, now: i64) -> bool {
+    checked <= 0 || checked > now || now - checked >= 7_200_000_000_000
+}
+
+fn available_space(store: str) -> u64 needs { std.sys.Process } fails { BackupError } {
+    let cmd = std.sys.command("/usr/bin/df")
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    for arg in ["--block-size=1", "--output=avail", "--", store.clone()] { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let text = run_text(cmd, 4096) ?? fail .Storage
+    let lines = text.lines()
+    if lines.len() != 2 { fail .Storage }
+    std.num.parse_u64(lines[1].trim()) ?? fail .Storage
+}
+
+
+fn local_status(store: str, minimum: u64) -> LocalStatus
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BackupError } {
+    checked_path(store)?
+    let lock = store_lock(store, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let repo = "$store/repo.git"
+    private_dir(repo)?
+    let format = repo_format(repo, true)?
+    let latest = current_snapshot(repo, format)?
+    let checked: i64 = 0
+    let path = "$store/last-verified.json"
+    if std.sys.Fs.exists(path) ?? fail .Storage {
+        let checkpoint = std.json.decode<Checkpoint>(read_state_file(path)?) ?? fail .Integrity
+        if checkpoint.snapshot == 0 || checkpoint.snapshot > latest.number { fail .Integrity }
+        if checkpoint.snapshot == latest.number { checked = checkpoint.checked_ns }
+    }
+    let now = std.sys.Clock.wall().ns
+    let stale = stale_check(checked, now) || checked < latest.observed_ns
+    let available = available_space(repo)?
+    let low = available == 0 || available < minimum
+    let result = LocalStatus {
+        snapshot: latest.number, checked_ns: checked, stale, frozen: latest.frozen, missing: latest.missing,
+        replica_configured: false, confirmed: 0, pending: 0, replica_checked_ns: 0,
+        replica_stale: false, behind: false, available_bytes: available, low_space: low,
+        review: stale || low || latest.frozen || latest.missing,
+    }
+    if replica_state(store, latest.number)? is .Some(state) {
+        result.replica_configured = true
+        result.confirmed = state.confirmed
+        result.pending = state.pending
+        result.replica_checked_ns = state.checked_ns
+        result.replica_stale = stale_check(state.checked_ns, now)
+        result.behind = state.confirmed != latest.number
+        result.review = result.review || result.replica_stale || result.behind
+    }
+    result
+}

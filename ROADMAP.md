@@ -27,15 +27,14 @@ Keep provider access disabled. Recheck these probes before toolchain upgrades.
 | Errors | Pass | An offline source leaves its old refs intact. The next fetch succeeds and the test batch returns 2, then 0 on clean retry. Native probe failures return 1. Neither captured stream exposed planted markers. |
 | Testing | Pass | Blood service layers inject failures. Native tests use disposable files, Git repositories and local sockets. A restore after garbage collection matched every ref and sample file and passed `git fsck --full`. |
 
-**HTTPS recommendation.** Evaluate system curl as the production API
-client while the [Blood TLS warning](https://github.com/anomalyco/blood#readme)
+**HTTPS decision.** Use system curl for discovery while the
+[Blood TLS warning](https://github.com/anomalyco/blood#readme)
 applies. In a separate manual check, curl 8.24.0 connected to a temporary
 OpenSSL server over a private Unix socket. It rejected an untrusted
 certificate and a trusted certificate for the wrong hostname (both exit 60).
 It returned HTTP 200 for the matching hostname with explicit trust.
 This tested [curl certificate checks](https://curl.se/docs/sslcerts.html)
-in isolation. The Blood client, homelab trust store and real providers
-still need verification before live use.
+in isolation. The deployment trust store and live providers remain unverified.
 
 ## 2. Offline inventory and planning — complete
 
@@ -72,8 +71,19 @@ with both source and primary offline. Only the accepted map is replicated.
 multi-relation pagination, interrupted discovery, unsafe credential input,
 strict response decoding and a loopback curl exchange. No live checks yet.
 
-- Verify read-only GitHub discovery and fetch, private coverage and token
-  rotation. Compare the inventory against a known list.
+In a manual TLS drill, the Blood adapter rejected both certificate failures
+above and decoded a trusted synthetic response. A disposable build pointed
+at static fixtures over the private socket produced the exact redacted
+two-page plan, exit 2 for an unmapped ID and empty stderr. Production
+commands have no origin or trust override.
+
+- With separate approval, compare discovery against an independent list of
+  expected IDs, including private repositories. Inspect only the redacted
+  plan. Repeat after rotating the metadata token. Verify revoked access
+  fails without a partial plan. Keep Git fetch and its contents credential
+  separate from this check.
+- Verify read-only GitHub fetch into isolated storage, including identity
+  checks and safe retry after interruption.
 - Verify direct repository-DID resolution, private visibility, object format,
   helper scope and bare Git access under the service account. Test expiry,
   restart, renewal and revocation without prompting or leaking credentials.
@@ -83,8 +93,14 @@ strict response decoding and a loopback curl exchange. No live checks yet.
 
 ## 6. Unattended operation and audit
 
-- Add read-only status and integrity checks. Detect stale copies, missing
-  refs, damaged objects and insufficient storage. Measure hourly run cost.
+[Status](status_tests.blood) and [integrity](verify_tests.blood) tests cover
+stale checkpoints, replica lag, an optional free-space floor, missing refs,
+damaged objects and recovery after primary corruption.
+In a native drill after garbage collection, deleting one old history ref
+left `git fsck --full` clean. `verify-local` detected the loss and exited 3.
+
+- Measure hourly run cost on deployment storage. Set a free-space floor
+  and a schedule for the full history scan.
 - Test systemd units locally and simulate overlap, reboot, missed runs and
   webhook failure. Check redaction and deduplication with a fake receiver.
 - Before deployment, rehearse independent recovery and document retention,

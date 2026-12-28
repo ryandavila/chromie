@@ -1,7 +1,8 @@
 # Working on Chromie
 
 Read README.md, DESIGN.md, ROADMAP.md and the relevant source before editing.
-The backup engine is proposed. Work one agreed milestone at a time.
+Local capture, replication and recovery are implemented. Keep live provider
+validation separate from offline development. Work one milestone at a time.
 
 ## Workflow
 

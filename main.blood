@@ -84,7 +84,7 @@ fn input_failure(error: InputError) -> u8 needs { std.sys.Stdio } {
 }
 
 fn offline(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let usage = "usage: chromie [check-config CONFIG | plan CONFIG INVENTORY | plan-github CONFIG TOKEN_FILE | backup-local SOURCE STORE | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET]"
+    let usage = "usage: chromie [check-config CONFIG | plan CONFIG INVENTORY | plan-github CONFIG TOKEN_FILE | backup-local SOURCE STORE | status-local STORE [MIN_FREE_BYTES] | verify-local STORE [REPLICA] | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET]"
     if args.len == 1 && args[0] == "--help" { return print_line(usage) }
     let planning = args.len == 3 && args[0] == "plan"
     if !planning && (args.len != 2 || args[0] != "check-config") { return fatal(usage) }
@@ -127,6 +127,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys
             }
             return print_plan(plan)
         }
+    }
+    if (args.len() == 2 || args.len() == 3) && args[0] == "status-local" {
+        let minimum: u64 = if args.len() == 3 {
+            std.num.parse_u64(args[2]) ?? return fatal("invalid minimum free space")
+        } else { 0 }
+        let result = try { local_status(args[1], minimum)? } catch {
+            error => return backup_failure(error),
+        }
+        if print_line(std.json.encode(result)) != 0 { return 3 }
+        return if result.review { 2 } else { 0 }
+    }
+    if (args.len() == 2 || args.len() == 3) && args[0] == "verify-local" {
+        let replica: Option<str> = if args.len() == 3 { .Some(args[2].clone()) } else { .None }
+        let result = try { verify_local(args[1], replica)? } catch {
+            error => return backup_failure(error),
+        }
+        if print_line(std.json.encode(result)) != 0 { return 3 }
+        return if result.incoming { 2 } else { 0 }
     }
     if args.len() == 3 && args[0] == "backup-local" { return run_backup(args[1], args[2]) }
     if args.len() == 3 && args[0] == "replicate-local" {

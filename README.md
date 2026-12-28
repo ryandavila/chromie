@@ -31,6 +31,8 @@ private storage, with no credentials or provider access.
   git -C "$root/source" -c user.name=Fixture -c user.email=fixture@example.invalid commit -m first
   ./chromie backup-local "$root/source" "$root/store"
   ./chromie replicate-local "$root/store" "$root/secondary"
+  ./chromie status-local "$root/store"
+  ./chromie verify-local "$root/store" "$root/secondary"
   mv "$root/source" "$root/offline"
   ./chromie restore-local "$root/store" 1 "$root/restored.git"
   mv "$root/store" "$root/unavailable"
@@ -64,6 +66,19 @@ directory in place. To list available numbers in a store, run
   refs into a new bare repository using only the replica and its
   `confirmed.json`. Keep that file with the replica. Historical snapshot
   numbers are recoverable from the primary store only.
+- `status-local STORE [MIN_FREE_BYTES]` checks the latest snapshot, recorded
+  replica progress and primary free space. It works with the source and
+  replica offline. It flags missing or future checkpoints, two hours without
+  verification, replica lag, frozen or missing refs, a full filesystem or
+  free bytes below the optional minimum. Review exits 2. Timestamps are
+  Unix nanoseconds. Zero means no matching checkpoint. This command needs
+  GNU `/usr/bin/df` on Linux and does not run an object integrity scan.
+- `verify-local STORE [REPLICA]` runs a full Git object check and verifies
+  every numbered manifest, historical ref map and promotion decision. Pass
+  the bound replica path to check the secondary against its last confirmed
+  snapshot too. `replica_verified` is zero when omitted. Leftover incoming
+  refs require review. A valid older replica can still be behind. Use
+  `status-local` for freshness. Neither command updates checkpoints.
 - Exit 0 means success. Backup exit 2 means a snapshot needs review.
   `frozen` flags blocked promotion and `missing` flags retained refs absent
   from the source. Exit 3 means failure and 4 means lock contention.

@@ -70,7 +70,7 @@ test "failed directory sync reports that replacement already happened" {
 }
 
 fn check_lock(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = acquire_lock(path)?
+    let fd = acquire_lock(path, .ReadWriteCreateNoFollow)?
     std.sys.Fs.close(move fd)?
 }
 
@@ -83,7 +83,7 @@ test "run lock excludes a second process across checkpoint replacements" {
         let state = dir.join("state")?
         let other = fixture("/usr/bin/flock", ["-n", "-E", "42", path.clone(), "echo", "acquired"])
         let blocked = {
-            let lock = acquire_lock(path)?
+            let lock = acquire_lock(path, .ReadWriteCreateNoFollow)?
             defer std.sys.Fs.close(move lock)?
             std.sys.write_text(state, "first")?
             std.sys.write_text(state, "second")?
@@ -144,7 +144,7 @@ test "killing a staged writer frees its lock without publishing partial state" {
         assert ready.to_str()? == "R"
         assert blocked.err() is .Some(std.sys.IoError { kind: .WouldBlock, .. })
 
-        let retry = acquire_lock(path)?
+        let retry = acquire_lock(path, .ReadWriteCreateNoFollow)?
         defer std.sys.Fs.close(move retry)?
         assert std.sys.Fs.read_text(dir.join("pending"))? == "partial"
         assert std.sys.Fs.read_text(state)? == "first"

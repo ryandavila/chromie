@@ -25,6 +25,10 @@ fn latest_verified(repo: str) -> Snapshot needs { std.sys.Process, std.sys.Fs } 
     private_dir(repo)?
     let format = repo_format(repo, true)?
     verify_objects(repo)?
+    current_snapshot(repo, format)?
+}
+
+fn current_snapshot(repo: str, format: str) -> Snapshot needs { std.sys.Process } fails { BackupError } {
     let latest = load_snapshot(repo, snapshot_oid(repo, "latest")?)?
     if latest.format != format || latest.accepted != read_refs(repo, "refs/")? { fail .Integrity }
     latest
@@ -39,11 +43,9 @@ fn save_replica_state(store: str, state: ReplicaState) needs { std.sys.Fs } fail
     std.sys.write_text("$store/replica.json", std.json.encode(state)) ?? fail .Storage
 }
 
-fn prepare_replica(store: str, target: str, format: str)
+fn prepare_replica(store: str, target: str, latest: Snapshot)
     -> ReplicaState needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
-    let path = "$store/replica.json"
-    if std.sys.Fs.exists(path) ?? fail .Storage {
-        let state = std.json.decode<ReplicaState>(read_state_file(path)?) ?? fail .Integrity
+    if replica_state(store, latest.number)? is .Some(state) {
         if state.target != target { fail .InvalidStore }
         return state
     }
@@ -51,7 +53,7 @@ fn prepare_replica(store: str, target: str, format: str)
     if std.sys.Fs.exists(target) ?? true { fail .UnsafePath }
     std.sys.Fs.create_dir_mode(target, 0o700) ?? fail .Storage
     std.sys.Fs.create_dir_mode("$target/repo.git", 0o700) ?? fail .Storage
-    init_bare("$target/repo.git", format)?
+    init_bare("$target/repo.git", latest.format)?
     let state = ReplicaState { target: target.clone(), confirmed: 0, pending: 0, checked_ns: 0 }
     save_replica_state(store, state)?
     state
@@ -129,23 +131,21 @@ fn replicate_local(store: str, target: str) -> u64
     checked_path(target)?
     if !separate_paths(store, target) { fail .UnsafePath }
     private_dir("$store/repo.git")?
-    let lock = store_lock(store)?
+    let lock = store_lock(store, .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
     let source = read_state_file("$store/source")?
     if !separate_paths(source, target) { fail .UnsafePath }
     let repo = "$store/repo.git"
     let latest = latest_verified(repo)?
     if latest.frozen { fail .Frozen }
-    let state = prepare_replica(store, target, latest.format)?
+    let state = prepare_replica(store, target, latest)?
     let remote = "$target/repo.git"
     private_dir(remote)?
-    let remote_lock = store_lock(target)?
+    let remote_lock = store_lock(target, .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move remote_lock)
     if repo_format(remote, true)? != latest.format { fail .InvalidStore }
     verify_objects(remote)?
     let actual = replica_refs(remote)?
-    if state.confirmed > latest.number || state.pending > latest.number
-        || (state.pending != 0 && state.pending <= state.confirmed) { fail .Integrity }
     if state.pending != 0 {
         let pending = replica_snapshot(repo, state.pending)?
         if actual == pending.accepted {
@@ -163,4 +163,14 @@ fn replicate_local(store: str, target: str) -> u64
     }
     confirm_replica(store, mut state, latest)?
     latest.number
+}
+
+fn replica_state(store: str, latest: u64) -> Option<ReplicaState> needs { std.sys.Fs } fails { BackupError } {
+    let path = "$store/replica.json"
+    if !(std.sys.Fs.exists(path) ?? fail .Storage) { return .None }
+    let state = std.json.decode<ReplicaState>(read_state_file(path)?) ?? fail .Integrity
+    if state.confirmed > latest || state.pending > latest
+        || (state.pending != 0 && state.pending <= state.confirmed)
+        || (state.confirmed == 0 && state.checked_ns != 0) { fail .Integrity }
+    .Some(state)
 }

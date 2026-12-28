@@ -101,7 +101,7 @@ respectively. It rejects final-component symlinks. Both offline commands
 hold an exclusive nonblocking lock on the open config file. This covers
 concurrent readers of the same inode. A replaced or copied config is a
 different lock. Future writers must use the stable run lock described below.
-Planning never opens the storage root or starts a child process.
+Offline planning never opens the storage root or starts a child process.
 
 The [inventory envelope](examples/inventory.json) declares the configured
 owner, `complete: true`, a positive `page_count` and one entry for every
@@ -201,6 +201,24 @@ Git commands have a 120-second deadline. Ref listings and manifests must
 fit in 8 MiB each. The source's symbolic HEAD is recorded even if unborn.
 Manual edits, power loss and disk damage can still require intervention.
 Use a separate copy for independent recovery.
+
+### Local audits
+
+Both audits take the existing lock without creating files or contacting
+the source. Status checks the latest manifest and the primary's recorded
+checkpoints. The pinned Blood filesystem service exposes no free-space
+query, so status runs GNU `df` against the repository filesystem under
+a five-second deadline. Available bytes alone cannot confirm the mount
+or predict the space needed by the next capture.
+
+Full verification checks object integrity and replays the promotion rules
+in snapshot order. It checks the historical refs against each manifest,
+including frozen snapshots. Passing a secondary path also checks its refs,
+objects and manifest against the primary's last confirmation. Pending
+publication must be reconciled first. Neither check proves authenticity
+against an attacker able to rewrite the entire store. Full verification
+launches multiple Git commands per snapshot and limits each ref listing
+to 8 MiB. Measure it separately from hourly capture.
 
 ### Local replication
 

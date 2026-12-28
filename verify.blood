@@ -1,0 +1,86 @@
+namespace chromie
+
+@derive(std.Json, Copy)
+struct Verification {
+    snapshots: u64,
+    replica_verified: u64,
+    incoming: bool,
+}
+
+// fsck cannot detect the loss of a ref if the remaining objects are valid.
+// Count the complete namespaces too, so stray, skipped and future refs cannot
+// silently fall outside the numbered manifest walk.
+fn verify_history(repo: str, latest: Snapshot) -> bool needs { std.sys.Process } fails { BackupError } {
+    let output = git_text(repo, ["for-each-ref", "--format=%(refname) %(symref)"])?
+    let manifests: u64 = 0
+    let tips: u64 = 0
+    let incoming = false
+    for line in output.lines() {
+        let pair = line.split_once(" ") ?? fail .Integrity
+        if !pair.after.is_empty() { fail .Integrity }
+        let name = pair.before
+        if name.starts_with("refs/chromie/snapshots/") {
+            manifests += 1
+        } else if name.starts_with("refs/history/") {
+            tips += 1
+        } else if name.starts_with("refs/incoming/") {
+            incoming = true
+        } else if name != "refs/chromie/latest" && !name.starts_with("refs/heads/") && !name.starts_with("refs/tags/") {
+            fail .Integrity
+        }
+    }
+    if manifests != latest.number { fail .Integrity }
+    let accepted = std.Map.new<str, str>()
+    let counted: u64 = 0
+    for index in 0..manifests {
+        let number = index + 1
+        let oid = snapshot_oid(repo, "snapshots/$number")?
+        let snapshot = load_snapshot(repo, oid)?
+        if snapshot.number != number || snapshot.format != latest.format
+            || !snapshot.head.starts_with("refs/heads/") { fail .Integrity }
+        let _ = git_text(repo, ["check-ref-format", snapshot.head.clone()]) ?? fail .Integrity
+        counted += snapshot.observed.len()
+        // Replay promotion from the previous accepted set, including frozen
+        // observations, instead of trusting the recorded decision.
+        let expected = snapshot.clone()
+        expected.accepted = move accepted
+        expected.frozen = false
+        expected.missing = false
+        decide_updates(repo, mut expected)?
+        if expected != snapshot { fail .Integrity }
+        accepted = snapshot.accepted
+    }
+    if counted != tips { fail .Integrity }
+    incoming
+}
+
+fn verify_secondary(store: str, target: str, latest: u64) -> u64
+    needs { std.sys.Process, std.sys.Fs } fails { BackupError } {
+    checked_path(target)?
+    if !separate_paths(store, target) { fail .UnsafePath }
+    let state = replica_state(store, latest)? ?? fail .InvalidStore
+    if state.target != target { fail .InvalidStore }
+    if state.pending != 0 || state.confirmed == 0 { fail .Push }
+    let lock = store_lock(target, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let actual = confirmed_replica(target)?
+    let expected = replica_snapshot("$store/repo.git", state.confirmed)?
+    if actual.number != state.confirmed || actual.checked_ns != state.checked_ns
+        || actual.head != expected.head || actual.format != expected.format
+        || actual.refs != expected.accepted { fail .ReplicaChanged }
+    actual.number
+}
+
+fn verify_local(store: str, replica: Option<str>) -> Verification
+    needs { std.sys.Process, std.sys.Fs } fails { BackupError } {
+    checked_path(store)?
+    let lock = store_lock(store, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let repo = "$store/repo.git"
+    let latest = latest_verified(repo)?
+    let incoming = verify_history(repo, latest)?
+    let confirmed: u64 = if replica is .Some(target) {
+        verify_secondary(store, target, latest.number)?
+    } else { 0 }
+    Verification { snapshots: latest.number, replica_verified: confirmed, incoming }
+}

@@ -1,8 +1,8 @@
 namespace chromie
 
 // Lock a stable inode in a trusted private directory, never the replaceable state.
-fn acquire_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
+fn acquire_lock(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let metadata = std.sys.Fs.stat_fd(fd)?
     if metadata.kind != .File || metadata.nlink != 1 || (metadata.mode & 0o077) != 0 {
@@ -29,9 +29,9 @@ fn separate_paths(a: str, b: str) -> bool {
     a != b && !a.starts_with("$b/") && !b.starts_with("$a/")
 }
 
-fn store_lock(store: str) -> std.os.Fd needs { std.sys.Fs } fails { BackupError } {
+fn store_lock(store: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { BackupError } {
     private_dir(store)?
-    try { acquire_lock("$store/run.lock")? } catch {
+    try { acquire_lock("$store/run.lock", how)? } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => fail .Busy,
         _ => fail .Storage,
     }

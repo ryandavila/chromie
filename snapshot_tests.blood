@@ -74,7 +74,7 @@ test "local store rejects competing writers, a changed source and unexpected ref
         repositories(root)?
         let original = backup_local("$root/source", "$root/store")?
         let busy = {
-            let lock = acquire_lock("$root/store/run.lock")?
+            let lock = acquire_lock("$root/store/run.lock", .ReadWriteCreateNoFollow)?
             defer std.sys.Fs.close(move lock)?
             try backup_local("$root/source", "$root/store")
         }

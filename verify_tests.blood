@@ -1,0 +1,91 @@
+namespace chromie
+
+test "verify checks frozen observations and an older replica independently of freshness" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let store = "$root/store"
+        let _ = seed_replica(root)?
+        let _ = advance_fixture(root)?
+        let _ = local_git(root, "source", ["tag", "-fa", "v1", "-m", "replaced"])?
+        let frozen = backup_local("$root/source", store)?
+        assert frozen.frozen
+        let before = read_state_file("$store/last-verified.json")?
+        let secondary = read_state_file("$root/secondary/confirmed.json")?
+        std.sys.Fs.rename("$root/source", "$root/offline")?
+        let result = verify_local(store, .Some("$root/secondary"))?
+        assert result.snapshots == 3 && result.replica_verified == 1 && !result.incoming
+        assert read_state_file("$store/last-verified.json")? == before
+        assert read_state_file("$root/secondary/confirmed.json")? == secondary
+        assert local_status(store, 0)?.behind
+        let _ = local_git(root, "secondary/repo.git", ["branch", "unexpected", "main"])?
+        let changed = try verify_local(store, .Some("$root/secondary"))
+        assert changed.err() == .Some(BackupError.ReplicaChanged)
+        assert verify_local(store, .None)?.replica_verified == 0
+    }
+}
+
+test "verify detects a lost historical ref even when fsck and current status are clean" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = seed_replica(root)?
+        let _ = advance_fixture(root)?
+        let _ = replicate_local("$root/store", "$root/secondary")?
+        let _ = local_git(root, "store/repo.git", ["update-ref", "-d", "refs/history/1/heads/main"])?
+        verify_objects("$root/store/repo.git")?
+        assert !local_status("$root/store", 0)?.review
+        let result = try verify_local("$root/store", .None)
+        assert result.err() == .Some(BackupError.Integrity)
+    }
+}
+
+test "verify flags staging leftovers and rejects a missing numbered manifest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = seed_replica(root)?
+        let _ = advance_fixture(root)?
+        let _ = local_git(root, "store/repo.git", ["update-ref", "refs/incoming/42/heads/main", "main"])?
+        assert verify_local("$root/store", .None)?.incoming
+        let _ = local_git(root, "store/repo.git", ["update-ref", "-d", "refs/chromie/snapshots/1"])?
+        let result = try verify_local("$root/store", .None)
+        assert result.err() == .Some(BackupError.Integrity)
+    }
+}
+
+test "verify rejects inconsistent promotion metadata in an older manifest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let original = seed_replica(root)?
+        let _ = advance_fixture(root)?
+        original.missing = true
+        let oid = git_input("$root/store/repo.git", ["hash-object", "-w", "--stdin"], std.json.encode(original))?
+        let _ = local_git(root, "store/repo.git", ["update-ref", "refs/chromie/snapshots/1", oid])?
+        let result = try verify_local("$root/store", .None)
+        assert result.err() == .Some(BackupError.Integrity)
+    }
+}
+
+test "verify catches a damaged historical object and leaves replica recovery available" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = seed_replica(root)?
+        let _ = advance_fixture(root)?
+        let repo = "$root/store/repo.git"
+        let oid = snapshot_oid(repo, "snapshots/1")?
+        let path = "$repo/objects/${oid[0..2]}/${oid[2..oid.len()]}"
+        assert std.sys.Fs.exists(path)?
+        std.sys.write_text(path, "damaged")?
+        let result = try verify_local("$root/store", .None)
+        assert result.err() == .Some(BackupError.Integrity)
+        assert restore_replica("$root/secondary", "$root/recovered")? == 1
+    }
+}
