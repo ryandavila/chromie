@@ -1,0 +1,127 @@
+namespace chromie
+
+fn fixture(program: str, args: std.Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    cmd
+}
+
+test "capture stdout separately and pass arguments literally" {
+    provide { std.sys.Host } {
+        let cmd = fixture("/bin/sh", ["-c", r#"echo noise >&2; printf %s "$1""#, "fixture", "*; echo"])
+        assert run_text(cmd, 7)? == "*; echo"
+    }
+}
+
+test "missing executable is distinct from a nonzero exit" {
+    provide { std.sys.Host } {
+        let missing = try run_text(fixture("/proc/self/chromie-missing-executable", []), 64)
+        assert missing.err() == .Some(CommandError.Missing)
+        let failed = try run_text(fixture("/bin/sh", ["-c", "exit 17"]), 64)
+        assert failed.err() == .Some(CommandError.Exited { code: 17 })
+    }
+}
+
+test "probe failures discard sensitive output on both streams" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let cmd = fixture("/bin/sh", ["-c", "echo secret; echo secret >&2; exit 23"])
+        assert probe(cmd) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "chromie: Git probe failed: exit code 23\n"
+    }
+}
+
+test "overflow on either stream rejects the entire result" {
+    provide { std.sys.Host } {
+        for script in ["printf 12345", "printf 12345 >&2"] {
+            let result = try run_text(fixture("/bin/sh", ["-c", script.clone()]), 4)
+            assert result.err() == .Some(CommandError.OutputLimit)
+        }
+    }
+}
+
+test "malformed text is rejected" {
+    provide { std.sys.Host } {
+        let cmd = fixture("/bin/sh", ["-c", r#"printf '\377'"#])
+        let result = try run_text(cmd, 64)
+        assert result.err() == .Some(CommandError.InvalidOutput)
+    }
+}
+
+test "signal termination is distinct from an exit code" {
+    provide { std.sys.Host } {
+        let result = try run_text(fixture("/bin/sh", ["-c", r#"kill -TERM $$"#]), 64)
+        assert result.err() == .Some(CommandError.Interrupted)
+    }
+}
+
+test "Git child gets only the probe environment and closed input" {
+    provide { std.sys.Host } {
+        let cmd = git_version_command()
+        cmd.program = "/usr/bin/env"
+        cmd.args.clear()
+        let env = run_text(cmd, 4096)?
+        assert env.lines().len() == 5
+        assert env.contains("GIT_TERMINAL_PROMPT=0\n")
+        assert env.contains("GIT_CONFIG_GLOBAL=/dev/null\n")
+        assert env.contains("GIT_CONFIG_NOSYSTEM=1\n")
+        assert env.contains("PATH=/usr/bin:/bin\n")
+        assert env.contains("LC_ALL=C\n")
+        cmd.program = "/bin/cat"
+        assert run_text(cmd, 64)? == ""
+    }
+}
+
+@timeout(ms: 5000)
+test "timeout stops a stalled child and the next probe succeeds" {
+    provide { std.sys.Host } {
+        let cmd = fixture("/bin/sleep", ["10"])
+        std.sys.timeout(mut cmd, 100_000_000)
+        let start = std.perf.now_ns()
+        let result = try run_text(cmd, 64)
+        let elapsed = std.perf.now_ns() - start
+        assert result.err() == .Some(CommandError.TimedOut)
+        assert elapsed >= 90_000_000 && elapsed < 3_000_000_000
+        assert run_text(git_version_command(), 4096)?.starts_with("git version ")
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 5000)
+test "timeout releases a lock held by a descendant" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        // Keep the shell waiting on a separate process that holds the lock.
+        let cmd = fixture("/bin/sh", ["-c", r#"flock -F lock sh -c 'echo ready > marker; exec sleep 10' & wait"#])
+        cmd.cwd = dir.path().clone()
+        std.sys.timeout(mut cmd, 500_000_000)
+        let result = try run_text(cmd, 64)
+        assert result.err() == .Some(CommandError.TimedOut)
+        assert std.sys.Fs.read_text(dir.join("marker"))? == "ready\n"
+        let retry = fixture("/usr/bin/flock", ["-w", "1", "lock", "echo", "acquired"])
+        retry.cwd = dir.path().clone()
+        assert run_text(retry, 64)? == "acquired\n"
+    }
+}
+
+@timeout(ms: 5000)
+test "closing both streams cannot bypass the deadline" {
+    provide { std.sys.Host } {
+        let cmd = fixture("/bin/sh", ["-c", "exec sleep 10 >/dev/null 2>&1"])
+        std.sys.timeout(mut cmd, 100_000_000)
+        let result = try run_text(cmd, 64)
+        assert result.err() == .Some(CommandError.TimedOut)
+    }
+}
+
+@timeout(ms: 5000)
+test "capture overflow stops a stalled producer before its deadline" {
+    provide { std.sys.Host } {
+        let cmd = fixture("/bin/sh", ["-c", "printf 12345; exec sleep 10"])
+        let result = try run_text(cmd, 4)
+        assert result.err() == .Some(CommandError.OutputLimit)
+    }
+}

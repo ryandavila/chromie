@@ -1,0 +1,211 @@
+# Chromie design
+
+Proposed for review. Only the Git version probe exists today.
+
+## What survives a bad sync?
+
+A replica answers “what can I clone now?” A backup must also answer “what did
+main and the release tags point to before Tuesday's incident?” Even a valid
+fast-forward can delete every file. Keep the exact ref map of each distinct,
+verified observation locally. Advance a separate set of convenient restore
+refs conservatively. Replicate only those refs to Tangled.
+
+```text
+Linux/macOS developers → GitHub
+                            ↓ authenticated inventory and read-only fetch
+                  Chromie on one Linux host
+                            ↓
+              persistent bare Git store per GitHub ID
+                  ├── historical snapshots and manifests
+                  └── accepted branches and tags → private Tangled repository
+```
+
+Scope is complete Git objects reachable from observed branches and tags,
+including annotated tag objects. Record the default branch separately.
+Git LFS payloads, submodule repositories, issues, releases and other hosting
+metadata need separate coverage. Report known gaps. An hourly poll can miss
+changes between runs. Measure exposure from the last verified success per
+copy, even if the timer fired on schedule.
+
+Local history shares a disk and a writer. Tangled can lag and lacks the
+historical ref maps. Neither protects against every compromise. Before relying
+on this as the sole backup, arrange independently administered, versioned or
+offline storage of consistent bare repositories and manifests. Test restoring
+it without the service account. Never give Chromie permission to expire it.
+
+## Inventory and policy
+
+1. Take one nonblocking exclusive lock on a stable file in the private state
+   directory for the entire run, including manual runs. Confirm the expected
+   persistent mount and free space. Fail closed on missing storage.
+2. Validate a versioned JSON file outside the checkout. Proposed fields are
+   owner, absolute storage root, optional include list, exclude list and
+   mappings keyed by numeric GitHub repository ID. Each mapping pins the
+   expected full name and one manually verified private HTTPS knot URL with
+   the **repository** DID. Keep real mappings out of source control.
+3. Verify the authenticated GitHub identity. Page through
+   [GET /user/repos](https://docs.github.com/en/rest/repos/repos#list-repositories-for-the-authenticated-user)
+   with `affiliation=owner` and `visibility=all`. Accept pagination only on the
+   expected HTTPS API origin. Check owner and ID, deduplicate and reject
+   conflicting entries. Incomplete discovery stops the run without mutations.
+   A complete response still only covers repositories visible to the token.
+4. Match exact full names. Exclusion wins. Omitted include selects all owned
+   repositories, an empty list selects none. Report newly visible, unmapped
+   repositories for review even outside the allowlist unless excluded.
+   Skip unmapped entries. Flag missing configured sources, renames, transfers
+   and name reuse. Never rebind IDs, infer deletion or remove stored data.
+5. Reject duplicate destinations, unexpected hosts, credentials in URLs,
+   redirects and unsafe paths. Bind each ID to its original destination in
+   state. Require review for changes. Verify destination identity, privacy
+   and compatible Git object format before writing. If private visibility
+   cannot be established reliably, keep remote writes disabled. A successful
+   login or a DID alone proves no visibility setting.
+
+Process selected repositories serially. A dry run may read inventories and
+remote refs and fetch into isolated temporary storage for ancestry checks.
+It must leave backups, checkpoints and remotes unchanged, skip Discord and
+report unknown checks honestly. A credential helper may renew its own session.
+Use fixtures for offline work.
+
+## Credentials and transport
+
+- **GitHub**. Use read-only metadata access for inventory and read-only
+  contents access for Git fetch, scoped to the intended repositories. Test
+  whether new private repositories are visible. A selected-repository token
+  can leave a discovery gap. Track expiry and rotate outside Chromie.
+- **Tangled**. The [CLI guide](https://tangled.org/docs/guides/cli/) and
+  installed 0.1.0 help describe per-checkout HTTPS setup and a fresh token
+  from the account's personal data server on each push. Bootstrap OAuth once
+  interactively as the dedicated service user with
+  `tangled auth login <handle> --no-browser`. Protect the callback and retain
+  a private, writable session directory across restarts. Use
+  `tangled auth setup-git --repo <repository-DID> --user <handle>` as a
+  candidate for setup in the backup repository. Verify bare-repository and
+  direct-knot support before relying on it. Never infer private targets by
+  handle or install a global helper.
+- **Renewal**. Per-push tokens still depend on the longer-lived OAuth session.
+  According to `tangled auth status --help`, status refreshes sessions when
+  needed. Under the same HOME and account, test helper access across expiry
+  and restart, then test explicit status refresh separately. Check the pinned
+  account, suppress raw output and bound both operations. On revocation or
+  failed renewal stop remote writes, continue local backups and request
+  interactive re-login. No stored account password or unattended login loop.
+- **Isolation**. Use protected credential files or service credentials and
+  host-scoped [Git helpers](https://git-scm.com/docs/gitcredentials).
+  Give each child only its required environment. Disable prompts, inherited
+  helpers, URL rewrites, hooks, tracing and unapproved transports. Use trusted
+  binaries, explicit argument vectors and validated full refs. Never check
+  out or execute fetched code. Keep secrets out of arguments, repository
+  URLs, config JSON, logs and crash reports. Treat the Discord URL as a secret.
+- **HTTP**. Blood's [maintainers](https://github.com/anomalyco/blood#readme)
+  warn against production use of its current TLS and cryptography. Test Blood
+  HTTP on loopback with fake data. Evaluate a system TLS client such as curl
+  for API and webhook HTTPS with protected input, certificate verification,
+  no redirects and bounded responses. Native Git handles Git HTTPS. No new
+  dependency is approved or required by the probe.
+
+## One repository, one run
+
+1. **Capture**. Open a self-contained bare store with no alternates or shallow
+   history. Recheck source identity around the fetch. Use [git fetch](https://git-scm.com/docs/git-fetch)
+   with atomic updates, no automatic tags or submodule recursion and explicit
+   head and tag refspecs into a fresh `refs/incoming/<run>/{heads,tags}/…`
+   namespace. Never fetch directly into accepted refs. Compare against the
+   observed inventory. Retry a racing source later. Reject truncated output,
+   incomplete transfers, missing objects and failed `git fsck --full`.
+2. **Record**. Save a durable manifest with ID, observation time, unique run
+   ID, object format, default branch and exact full ref names and object IDs.
+   Create write-once `refs/history/<run>/{heads,tags}/…` pointing to those
+   objects. These refs keep old objects reachable through garbage collection.
+   Reuse identical snapshots and record successful check times separately.
+   Preserve empty observations explicitly. Integrity proves connectivity,
+   not that commits are trustworthy.
+3. **Decide**. Compare the verified map to accepted `refs/heads/*` and
+   `refs/tags/*`. Check branch ancestry with `git merge-base --is-ancestor`.
+   Distinguish a negative result from a command error. Compare tags by their
+   own object IDs, never just peeled commit IDs.
+
+   | Observation | Local decision |
+   | --- | --- |
+   | Unchanged | Leave the ref alone |
+   | New branch or tag | Create if the name is free |
+   | Branch descends from accepted tip | Fast-forward |
+   | Source ref absent | Retain accepted ref and report disappearance |
+   | Branch rewound or divergent, tag moved, or namespace conflict | Keep snapshot for review, freeze promotion for this repository |
+   | Source unavailable or verification failed | Keep previous verified state, report failure |
+
+4. **Commit locally**. Use a [git update-ref --stdin](https://git-scm.com/docs/git-update-ref)
+   transaction with create-only history refs and expected old IDs for accepted
+   updates. Stage the manifest first. Mark complete only after rereading refs
+   and verifying the manifest. On restart reconcile pending records with refs
+   before proceeding. Quarantine mismatches and retain earlier snapshots.
+   Never assume Git, files and network share a transaction. Clean up only
+   disposable incoming refs after reconciliation. No automatic history expiry.
+5. **Replicate**. Compare Tangled's advertised refs with the last confirmed
+   remote map and accepted tips. Require approval of an existing baseline.
+   Stop on unexplained remote changes, missing previously confirmed refs,
+   mismatched tags or unproven ancestry. Send only explicit creations and
+   fast-forwards using [git push --atomic](https://git-scm.com/docs/git-push).
+   No force, deletion, pruning, mirror or private namespaces. Fail closed if
+   atomic push is unsupported. Reread and compare exact refs before advancing
+   the remote checkpoint. If the reply was lost, reconcile the recorded
+   intended map on the next run before retrying. Never roll back a verified
+   local capture because the remote failed.
+
+## Operations and failure handling
+
+Use the same one-shot executable manually and from an hourly persistent
+systemd timer. Run as a dedicated unprivileged user with restrictive umask,
+persistent private state and bounded CPU, disk and runtime. Apply finite
+command, HTTP and run deadlines. Verify descendant cleanup before releasing
+the lock. Retry only transient reads with bounded backoff within budget,
+respect rate limits and defer ambiguous writes to reconciliation.
+
+Continue after isolated repository failures. Stop on unsafe global state.
+Emit JSON lines with run ID, opaque repository ID, stage, outcome, duration,
+safe error code and last verified timestamps. Never serialize subprocess
+errors directly. Send only deduplicated, sanitized actionable summaries to
+Discord after opt-in. Record notification failure separately. Monitor stale
+success externally since a stopped timer cannot report itself.
+
+Proposed exit codes are 0 for a clean run, 2 for incomplete coverage or
+action required, 3 for fatal setup or inventory failure and 4 for lock
+contention before processing. Fatal errors take precedence. Dry runs
+label all results as plans and never count as verified backups.
+
+## Recovery drill
+
+Stop scheduled writes and preserve the originals. Pick a trusted manifest
+from before the incident, using an independent copy when compromise is
+suspected. In a fresh private directory, set `format` and `run` to the object
+format and run ID from the manifest. Set `store` to the absolute path of the
+local bare backup. Restore into a new repository.
+
+```sh
+git init --bare --object-format="$format" recovered.git
+git -C recovered.git fetch --no-tags "$store" \
+  "refs/history/$run/heads/*:refs/heads/*" \
+  "refs/history/$run/tags/*:refs/tags/*"
+git -C recovered.git fsck --full
+git -C recovered.git for-each-ref --format='%(refname) %(objectname)' refs/heads refs/tags
+```
+
+For Tangled alone use the verified private URL and scoped read helper in a
+fresh repository, replacing the source patterns with `refs/heads/*` and
+`refs/tags/*`. Compare against the last confirmed remote manifest. Only
+reachable objects and retained remote refs are assured. Without a trusted
+manifest report completeness as unknown. Compare every name and ID, set HEAD
+to a verified branch, then inspect representative files in isolation before
+resuming development. Never push a restoration automatically.
+
+## Decisions for review
+
+- Should new, unmapped repositories get local-only protection immediately?
+  The proposal waits for explicit enrollment to avoid copying unintended data.
+- Should inventory cover every personal repository, including future private
+  ones, or only repositories granted individually? The former needs broader
+  metadata access. Fetch access can remain narrower.
+- Where should the independent copy live, and how much history can it retain?
+  Start with no automated expiry and alert before storage runs low.
+- Should a rewrite freeze the whole repository or just the affected refs?
+  The proposal freezes promotion together while continuing local snapshots.

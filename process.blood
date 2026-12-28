@@ -1,0 +1,32 @@
+namespace chromie
+
+// Never carry child output, arguments or paths across the error boundary.
+@derive(Eq, Copy)
+enum CommandError {
+    Missing,
+    TimedOut,
+    OutputLimit,
+    InvalidOutput,
+    Exited { code: u8 },
+    Interrupted,
+    Io,
+}
+
+fn run_text(cmd: std.sys.Command, limit: u64) -> str needs { std.sys.Process } fails { CommandError } {
+    if cmd.timeout_ns == 0 || limit == 0 { fail .Io }
+    let output = try { std.sys.run_bytes(cmd, limit)? } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => fail .Missing,
+            .TimedOut => fail .TimedOut,
+            _ => fail .Io,
+        },
+    }
+    if output.truncated { fail .OutputLimit }
+    match output.status {
+        .Code { code } => if code != 0 { fail .Exited { code } },
+        _ => fail .Interrupted,
+    }
+    try { std.text.from_utf8(output.stdout)? } catch {
+        std.Malformed { .. } => fail .InvalidOutput,
+    }
+}
