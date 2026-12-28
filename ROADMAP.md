@@ -103,8 +103,16 @@ The [local runner tests](batch_tests.blood) cover dry runs, lock contention,
 invalid job lists, partial failures, recovery and retries across stores.
 Enrollment is manual and file transport is the only enabled Git protocol.
 
+On Ubuntu 24.04, the [development setup](scripts/setup-dev.sh) passed a
+fresh user install and repeat run. Blood 0.0.25 and Clang 18 passed all 89
+tests in default and native release modes. On the host's ext4 filesystem,
+SHA-1 and SHA-256 drills recovered exact refs from each copy after garbage
+collection. A process file-size limit interrupted capture without advancing
+checkpoints. Retry succeeded. Power loss and real disk exhaustion remain
+untested.
+
 The [systemd examples](systemd/) passed static verification with systemd
-263 and a temporary executable path. The UTC schedule crossed New Year
+255 and 263 and a temporary executable path. The UTC schedule crossed New Year
 correctly. A manual drill used a stale checkpoint and four commits between
 runs. One catch-up restored all five reachable commits. Repeating it reused
 the same snapshot. A competing directory lock caused exit 4.

@@ -194,7 +194,25 @@ Repositories hidden from the token can be absent even on success.
 
 Install Git at `/usr/bin/git`, Clang 16 or newer and the Blood version pinned in
 `package.blood` (0.0.25). Check the [platform requirements](https://github.com/anomalyco/blood#readme).
-For a new Linux installation, download and review the installer before running it.
+
+On Ubuntu 24.04, run the [setup script](scripts/setup-dev.sh) as your
+development user. The default check makes no changes. If Ubuntu packages
+are missing, run `sudo -v` in the same terminal before installing.
+
+```sh
+./scripts/setup-dev.sh --check
+./scripts/setup-dev.sh --install
+```
+
+Only missing Ubuntu packages use sudo. The script checks the tagged Blood
+installer's SHA-256 before running it. The installer verifies the release
+archive and installs under `~/.blood`. A fresh install links `blood` into
+`~/.local/bin`. Add that directory to PATH if needed. Rerunning setup skips
+a working pinned compiler. Setup never creates a service account or starts
+a backup. When changing the toolchain pin, review the new installer and
+update the version and digest in the script.
+
+On other supported Linux hosts, review the installer before running it.
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh -o install-blood.sh
@@ -228,7 +246,7 @@ lock holder. Blood service layers let the tests fail just the rename or the
 directory flush while other operations use the real filesystem.
 
 The [HTTP tests](http_tests.blood) need permission to bind IPv4 loopback
-and a system curl at `/usr/bin/curl` (tested with 8.24.0). Blood serves
+and a system curl at `/usr/bin/curl` (tested with 8.5.0 and 8.24.0). Blood serves
 synthetic responses on ephemeral ports. The GitHub adapter also uses curl.
 Run `BLOOD_NO_VERDICT_CACHE=1 blood test github_tests.blood` to exercise
 the adapter locally. The `GitHub` service in [github.blood](github.blood)
