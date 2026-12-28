@@ -1,0 +1,144 @@
+namespace chromie
+
+fn one_page(repositories: str) -> str {
+    r#"{"owner":"fixture","complete":true,"page_count":1,"pages":[{"page":1,"repositories":REPOS}]}"#.replace("REPOS", repositories)
+}
+
+fn mapped_record() -> str {
+    r#"{"id":9007199254740993,"full_name":"fixture/example","private":true,"fork":true,"archived":true}"#
+}
+
+test "plan orders pages by ID, coalesces repeated records and redacts names" {
+    let config = decode_config(sample_config())?
+    let first = r#"{"page":1,"repositories":[REPO]}"#.replace("REPO", mapped_record())
+    let last = r#"{"page":2,"repositories":[REPO,{"id":2,"full_name":"fixture/new","private":false}]}"#.replace("REPO", mapped_record())
+    let template = r#"{"owner":"fixture","complete":true,"page_count":2,"pages":[PAGES]}"#
+    let plan = build_plan(config, template.replace("PAGES", "$last,$first"))?
+    assert plan == build_plan(config, template.replace("PAGES", "$first,$last"))?
+    assert std.json.encode(plan) == r#"{"dry_run":true,"review":true,"repositories":[{"id":"2","action":"unmapped"},{"id":"9007199254740993","action":"would_backup"}]}"#
+}
+
+test "plan respects exclusion, empty includes and unmapped coverage gaps" {
+    let config = decode_config(sample_config())?
+    let record = mapped_record()
+    let input = one_page("[$record]")
+    let all = build_plan(config, input)?
+    assert !all.review
+    assert all.repositories[0].action == .WouldBackup
+    config.include = .Some([])
+    assert build_plan(config, input)?.repositories[0].action == .NotIncluded
+    let outside = one_page(r#"[{"id":2,"full_name":"fixture/new","private":true}]"#)
+    assert build_plan(config, outside)?.repositories[0].action == .Unmapped
+    config.include = .Some(["fixture/example"])
+    config.exclude = ["fixture/example", "fixture/new"]
+    let excluded = build_plan(config, input)?
+    assert excluded.repositories[0].action == .Excluded
+    assert !excluded.review
+    assert !build_plan(config, outside)?.review
+}
+
+test "plan never rebinds a renamed or missing mapping by name" {
+    let config = decode_config(sample_config())?
+    let record = mapped_record()
+    let renamed = build_plan(config, one_page("[$record]".replace("example", "changed")))?
+    assert renamed.review
+    assert renamed.repositories[0].action == .Renamed
+    let reused = build_plan(config, one_page("[$record]".replace("9007199254740993", "9")))?
+    assert reused.review
+    assert reused.repositories[0].action == .NameReused
+    assert reused.repositories[1].action == .Missing
+    let empty = build_plan(config, one_page("[]"))?
+    assert empty.review
+    assert empty.repositories[0].action == .Missing
+}
+
+test "plan rejects conflicting metadata, duplicate names and foreign owners" {
+    let config = decode_config(sample_config())?
+    let record = mapped_record()
+    for conflict in [
+        record.replace("example", "elsewhere"),
+        record.replace("true", "false"),
+        record.replace("9007199254740993", "2").replace("example", "EXAMPLE"),
+    ] {
+        let result = try build_plan(config, one_page("[$record,$conflict]"))
+        assert result.err() == .Some(InventoryError.Conflict)
+    }
+    let wrong = record.replace("{", r#"{"owner":{"login":"other"},"#)
+    let result = try build_plan(config, one_page("[$wrong]"))
+    assert result.err() == .Some(InventoryError.WrongOwner)
+    let transferred = try build_plan(config, one_page("[$record]".replace("fixture/", "other/")))
+    assert transferred.err() == .Some(InventoryError.InvalidRecord)
+}
+
+test "plan refuses partial inventories and page gaps before producing output" {
+    let config = decode_config(sample_config())?
+    let ok = one_page("[]")
+    for incomplete in [
+        ok.replace("true", "false"),
+        ok.replace("count\":1", "count\":2"),
+        ok.replace("page\":1", "page\":2"),
+        ok.replace("page\":1", "page\":0"),
+    ] {
+        let result = try build_plan(config, incomplete)
+        assert result.err() == .Some(InventoryError.Incomplete)
+    }
+    let duplicate = r#"{"owner":"fixture","complete":true,"page_count":2,"pages":[{"page":1,"repositories":[]},{"page":1,"repositories":[]}]}"#
+    let result = try build_plan(config, duplicate)
+    assert result.err() == .Some(InventoryError.Incomplete)
+}
+
+test "offline planning leaves inputs and storage untouched on success and failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let config_path = dir.join("config.json")?
+        let inventory_path = dir.join("inventory.json")?
+        let storage = dir.join("storage")?
+        let config = sample_config().replace("/srv/chromie", storage)
+        let record = mapped_record()
+        let inventory = one_page("[$record]")
+        let args = ["plan", config_path.clone(), inventory_path.clone()]
+        std.sys.write_text(config_path, config)?
+        std.sys.write_text(inventory_path, inventory)?
+        assert offline(args) == 0
+        let plan = std.json.decode<Plan>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !plan.review && plan.dry_run
+        assert plan.repositories[0].action == .WouldBackup
+        assert std.sys.Fs.read_text(inventory_path)? == inventory
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let partial = inventory.replace("complete\":true", "complete\":false")
+        std.sys.write_text(inventory_path, partial)?
+        assert offline(args) == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "chromie: incomplete inventory\n"
+        assert std.sys.Fs.read_text(config_path)? == config
+        assert std.sys.Fs.read_text(inventory_path)? == partial
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+        assert !std.sys.Fs.exists(storage)?
+    }
+}
+
+test "offline planning reports contention before reading the inventory and retries cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("config")?
+        let input = dir.join("inventory")?
+        std.sys.write_text(path, sample_config())?
+        let args = ["plan", path.clone(), input.clone()]
+        let status = {
+            let lock = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close(move lock)?
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            offline(args)
+        }
+        assert status == 4
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "chromie: configuration in use\n"
+        std.sys.write_text(input, one_page("[]"))?
+        assert offline(args) == 2
+        let plan = std.json.decode<Plan>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert plan.review && plan.repositories[0].action == .Missing
+    }
+}

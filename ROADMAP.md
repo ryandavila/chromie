@@ -1,6 +1,6 @@
 # Chromie roadmap
 
-The next milestone is offline inventory and planning. Review [the design](DESIGN.md)
+The next milestone is local backup and restore. Review [the design](DESIGN.md)
 before starting the engine. Each milestone ends with reproducible tests, native execution
 and a short record of limitations. Use synthetic data and disposable local
 repositories unless a specific live operation has been authorized.
@@ -14,7 +14,7 @@ budget.
 ## 1. Blood 0.0.25 feasibility — complete for offline development
 
 **Decision.** Continue with pinned Blood and native Git. Proceed to the
-offline planner using the [draft version 1 schema](DESIGN.md#proposed-version-1-configuration).
+offline planner using the [version 1 schema](DESIGN.md#version-1-configuration).
 Keep provider access disabled. Recheck these probes before toolchain upgrades.
 
 | Area | Linux result | Evidence and limits |
@@ -37,13 +37,14 @@ This tested [curl certificate checks](https://curl.se/docs/sslcerts.html)
 in isolation. The Blood client, homelab trust store and real providers
 still need verification before live use.
 
-## 2. Offline inventory and planning
+## 2. Offline inventory and planning — complete
 
-- Parse synthetic JSON and paginated GitHub fixtures. Test private, archived,
-  forked, excluded, unmapped, renamed, missing and reused names.
-- Demonstrate deterministic decisions, collision rejection and no mutations
-  on partial discovery. A dry run produces a redacted plan and leaves state
-  unchanged. Two simultaneous invocations yield one lock winner.
+The [planner tests](plan_tests.blood) cover paginated fixtures, exclusions,
+private repositories, forks, archives, identity changes and incomplete input.
+The CLI emits a deterministic redacted plan without touching backup storage.
+Two overlapping native invocations with the same config and 6,000 synthetic
+records produced one lock winner. This lock covers that configuration inode
+only. Use a stable storage lock before introducing backup writes.
 
 ## 3. Local backup and restore
 

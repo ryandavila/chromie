@@ -1,6 +1,7 @@
 # Chromie design
 
-Proposed for review. Only the Git version probe exists today.
+The Git version probe, configuration validation and offline planner are
+implemented. Provider access, storage and replication are proposed.
 
 ## What survives a bad sync?
 
@@ -66,11 +67,11 @@ It must leave backups, checkpoints and remotes unchanged, skip Discord and
 report unknown checks honestly. A credential helper may renew its own session.
 Use fixtures for offline work.
 
-### Proposed version 1 configuration
+### Version 1 configuration
 
-The [typed fixture](config_tests.blood) defines the draft contract for the
-offline planner. The executable does not read it yet. Reject unknown or
-duplicate fields at both levels. Only `include` may be omitted.
+The [decoder](config.blood) validates the [example configuration](examples/config.json)
+for both offline commands. Unknown or duplicate fields at either level are
+invalid. Only `include` may be omitted.
 
 | Field | Value |
 | --- | --- |
@@ -91,6 +92,34 @@ a [PLC identifier](https://web.plc.directory/spec/did-plc). A valid string
 does not establish identity or privacy. Likewise, path validation cannot
 confirm a mount or detect symlinks. Check these separately before writes.
 Keep authentication and webhook secrets entirely outside this schema.
+
+### Offline inventory and decisions
+
+`plan CONFIG INVENTORY` reads UTF-8 regular files up to 1 MiB and 16 MiB
+respectively. It rejects final-component symlinks. Both offline commands
+hold an exclusive nonblocking lock on the open config file. This covers
+concurrent readers of the same inode. A replaced or copied config is a
+different lock. Future writers must use the stable run lock described below.
+Planning never opens the storage root or starts a child process.
+
+The [inventory envelope](examples/inventory.json) declares the configured
+owner, `complete: true`, a positive `page_count` and one entry for every
+page from 1 through that count. Use one empty page for an empty account.
+The planner checks the declaration and page sequence. Only the producer can
+attest that the export covered every accessible repository.
+
+Each repository requires `id`, `full_name` and `private`. Extra GitHub fields
+are allowed. Check `owner.login` when supplied. Private, archived and forked
+repositories follow the same rules. Deduplicate repeated records with equal
+decoded fields. Reject conflicting IDs or case-insensitive name collisions
+before emitting a plan.
+
+Exclusion wins. A new ID using a configured name gets `name_reused`, and a
+known ID with a changed name gets `renamed`. Neither inherits a destination.
+Absent configured IDs get `missing`. Unmapped repositories get `unmapped`
+even outside the include list. These four decisions trigger review. An
+unchanged mapping gets `would_backup` if selected or `not_included` otherwise.
+An owner mismatch invalidates the entire input.
 
 ## Credentials and transport
 

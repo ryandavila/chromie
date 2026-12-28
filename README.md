@@ -6,14 +6,41 @@ Linux job that reads GitHub, keeps local bare backups and updates explicitly
 mapped private Tangled repositories. Development machines can keep pushing
 to GitHub as usual.
 
-**Today Chromie only runs `git --version` with a five-second timeout.**
-It needs no credentials, contacts no remotes and creates no backups.
-Do not rely on it for recovery yet.
+**Chromie can validate a configuration and plan backups offline.** It needs
+no credentials, contacts no remotes and creates no backups. Running it
+without arguments still checks Git's version with a five-second timeout.
 
 The proposed design keeps historical branch and tag snapshots locally.
 A force-push, deletion or compromised upstream must leave older restore
 points available. See [DESIGN.md](DESIGN.md) for failure and recovery
 semantics and [ROADMAP.md](ROADMAP.md) for the next experiments.
+
+## Try an offline plan
+
+After building the binary, run the included synthetic example.
+
+```sh
+./chromie check-config examples/config.json
+./chromie plan examples/config.json examples/inventory.json
+```
+
+The second command intentionally exits **2**. Repository 42 has a matching
+ID and name (`would_backup`), 51 is `excluded`, and 87 is `unmapped` and
+needs review. The plan prints one JSON object sorted by numeric ID. IDs are
+decimal strings so consumers can preserve their full precision. Names, paths
+and destinations stay out of the output. Treat IDs as private metadata.
+
+| Exit | Meaning for offline commands |
+| --- | --- |
+| 0 | Configuration valid or plan needs no review |
+| 2 | Review an unmapped, missing, renamed or reused repository name |
+| 3 | Invalid arguments, input or output failure. Discard any output |
+| 4 | Another process holds the configuration lock |
+
+Use [the version 1 schema](DESIGN.md#version-1-configuration) and
+[example inventory](examples/inventory.json). Only use synthetic data in
+this checkout. The inventory is a synthetic export of a discovery
+result. A plan cannot verify source availability or destination privacy.
 
 ## Development
 

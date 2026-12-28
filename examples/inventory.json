@@ -1,0 +1,20 @@
+{
+  "owner": "fixture",
+  "complete": true,
+  "page_count": 2,
+  "pages": [
+    {
+      "page": 1,
+      "repositories": [
+        {"id": 42, "full_name": "fixture/project", "private": true},
+        {"id": 51, "full_name": "fixture/scratch", "private": true, "fork": true}
+      ]
+    },
+    {
+      "page": 2,
+      "repositories": [
+        {"id": 87, "full_name": "fixture/new", "private": true}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+namespace chromie
+
+// Only the synthetic envelope is strict. GitHub may add metadata to records.
+@derive(std.Json, Eq)
+struct RepositoryRecord {
+    id: u64,
+    full_name: str,
+    @std.Json(rename: "private")
+    is_private: bool,
+    archived: bool = false,
+    fork: bool = false,
+    owner: Option<RepositoryOwner>,
+}
+
+@derive(std.Json, Eq)
+struct RepositoryOwner { login: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct InventoryPage {
+    page: u64,
+    repositories: std.Vec<RepositoryRecord>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Inventory {
+    owner: str,
+    complete: bool,
+    page_count: u64,
+    pages: std.Vec<InventoryPage>,
+}
+
+@derive(Eq, Copy)
+enum InventoryError { InvalidJson, Incomplete, WrongOwner, InvalidRecord, Conflict }
+
+fn inventory_records(owner: str, text: str) -> std.Map<u64, RepositoryRecord> fails { InventoryError } {
+    let inventory = std.json.decode<Inventory>(text) ?? fail .InvalidJson
+    if inventory.owner != owner { fail .WrongOwner }
+    if !inventory.complete || inventory.page_count == 0 || inventory.page_count != inventory.pages.len() {
+        fail .Incomplete
+    }
+    let records = std.Map.new<u64, RepositoryRecord>()
+    let names = std.Set.new<str>()
+    let pages = std.Set.new<u64>()
+    for page in inventory.pages {
+        if page.page == 0 || page.page > inventory.page_count || !pages.insert(page.page) {
+            fail .Incomplete
+        }
+        for repo in page.repositories {
+            if repo.id == 0 || !valid_name(owner, repo.full_name) { fail .InvalidRecord }
+            if repo.owner is .Some(account) {
+                if account.login != owner { fail .WrongOwner }
+            }
+            if records.get_view(repo.id) is .Some(previous) {
+                if previous != repo { fail .Conflict }
+                continue
+            }
+            if !names.insert(std.text.ascii_lower_str(repo.full_name)) { fail .Conflict }
+            records.insert(repo.id, repo.clone())
+        }
+    }
+    records
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "snake_case")
+enum Action { WouldBackup, Excluded, NotIncluded, Unmapped, Missing, Renamed, NameReused }
+
+// Keep private input types out of the printable plan. Decimal strings
+// preserve large IDs even for consumers that parse JSON numbers as doubles.
+@derive(std.Json, Eq)
+struct Decision { id: str, action: Action }
+
+@derive(std.Json, Eq)
+struct Plan {
+    dry_run: bool,
+    review: bool,
+    repositories: std.Vec<Decision>,
+}
+
+fn decide(config: Config, name: str, expected: Option<str>, reused: bool) -> Action {
+    if config.exclude.contains(name) { return .Excluded }
+    if reused { return .NameReused }
+    let .Some(original) = expected else { return .Unmapped }
+    if name != original { return .Renamed }
+    if config.include is .Some(names) {
+        if !names.contains(name) { return .NotIncluded }
+    }
+    .WouldBackup
+}
+
+fn build_plan(config: Config, text: str) -> Plan fails { InventoryError } {
+    let records = inventory_records(config.owner, text)?
+    let expected = std.Map.new<u64, str>()
+    let configured_ids = std.Map.new<str, u64>()
+    let ids = records.keys()
+    for mapping in config.mappings {
+        expected.insert(mapping.id, mapping.full_name.clone())
+        configured_ids.insert(std.text.ascii_lower_str(mapping.full_name), mapping.id)
+        if !records.contains(mapping.id) { ids.push(mapping.id) }
+    }
+    ids.sort()
+    let plan = Plan { dry_run: true, review: false, repositories: [] }
+    for id in ids {
+        let action: Action = if records.get_view(id) is .Some(repo) {
+            let key = std.text.ascii_lower_str(repo.full_name)
+            let reused = (configured_ids.get(key) ?? id) != id
+            decide(config, repo.full_name, expected.lookup(id), reused)
+        } else {
+            let name = expected.get(id) ?? fail .InvalidRecord
+            if config.exclude.contains(name) { .Excluded } else { .Missing }
+        }
+        match action {
+            .WouldBackup | .Excluded | .NotIncluded => (),
+            .Unmapped | .Missing | .Renamed | .NameReused => plan.review = true,
+        }
+        plan.repositories.push(Decision { id: "$id", action })
+    }
+    plan
+}

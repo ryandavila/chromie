@@ -1,0 +1,126 @@
+namespace chromie
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+struct Mapping {
+    id: u64,
+    full_name: str,
+    destination: str,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+struct Config {
+    version: u64,
+    owner: str,
+    storage_root: str,
+    @std.Json(omit_empty)
+    include: Option<std.Vec<str>>,
+    exclude: std.Vec<str>,
+    mappings: std.Vec<Mapping>,
+}
+
+@derive(Eq, Copy)
+enum ConfigError {
+    InvalidJson,
+    UnsupportedVersion,
+    InvalidInclude,
+    InvalidOwner,
+    InvalidRoot,
+    InvalidName,
+    InvalidId,
+    InvalidDestination,
+    Duplicate,
+}
+
+fn valid_owner(owner: str) -> bool {
+    if owner.is_empty() || owner.starts_with("-") || owner.ends_with("-") || owner.contains("--") { return false }
+    for i in 0..owner.len() {
+        let b = owner.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+    }
+    true
+}
+
+fn valid_name(owner: str, full_name: str) -> bool {
+    let parts = full_name.split("/")
+    if parts.len() != 2 || parts[0] != owner { return false }
+    let name = parts[1]
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+fn check_rules(owner: str, rules: std.Vec<str>) fails { ConfigError } {
+    let seen = std.Set.new<str>()
+    for name in rules {
+        if !valid_name(owner, name) { fail .InvalidName }
+        if !seen.insert(std.text.ascii_lower_str(name)) { fail .Duplicate }
+    }
+}
+
+// Only the explicit knot and canonical repository DID shape under evaluation.
+fn valid_destination(url: str) -> bool {
+    let prefix = "https://knot1.tangled.sh/did:plc:"
+    if !url.starts_with(prefix) || url.len() != prefix.len() + 24 { return false }
+    for i in prefix.len()..url.len() {
+        let b = url.byte(i)
+        if !std.text.is_ascii_lower(b) && !(b >= '2' && b <= '7') { return false }
+    }
+    true
+}
+
+fn validate_config(config: Config) fails { ConfigError } {
+    if !valid_owner(config.owner) { fail .InvalidOwner }
+    let root = config.storage_root
+    if !root.starts_with("/") || root == "/" || std.path.normalize(root) != root { fail .InvalidRoot }
+    for i in 0..root.len() {
+        if root.byte(i) < 32 || root.byte(i) == 127 { fail .InvalidRoot }
+    }
+    if config.include is .Some(names) { check_rules(config.owner, names)? }
+    check_rules(config.owner, config.exclude)?
+
+    let ids = std.Set.new<u64>()
+    let names = std.Set.new<str>()
+    let destinations = std.Set.new<str>()
+    for mapping in config.mappings {
+        if mapping.id == 0 { fail .InvalidId }
+        if !valid_name(config.owner, mapping.full_name) { fail .InvalidName }
+        if !valid_destination(mapping.destination) { fail .InvalidDestination }
+        if !ids.insert(mapping.id) || !names.insert(std.text.ascii_lower_str(mapping.full_name))
+            || !destinations.insert(mapping.destination.clone()) { fail .Duplicate }
+    }
+}
+
+fn decode_config(text: str) -> Config fails { ConfigError } {
+    let config = try { std.json.decode<Config>(text)? } catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    if config.version != 1 { fail .UnsupportedVersion }
+    // Only omission means all repositories. Explicit null must not widen scope.
+    if config.include.is_none() {
+        let field = try { std.json.Cursor.new(text).get_field("include")? } catch {
+            std.json.Bad { .. } => fail .InvalidJson,
+        }
+        if field.is_some() { fail .InvalidInclude }
+    }
+    validate_config(config)?
+    config
+}
+
+fn config_message(error: ConfigError) -> str {
+    match error {
+        .InvalidJson => "invalid JSON, fields or types",
+        .UnsupportedVersion => "unsupported version",
+        .InvalidInclude => "include must be an array",
+        .InvalidOwner => "invalid owner",
+        .InvalidRoot => "invalid storage root",
+        .InvalidName => "invalid repository name or owner mismatch",
+        .InvalidId => "invalid repository ID",
+        .InvalidDestination => "invalid destination",
+        .Duplicate => "duplicate rule or mapping",
+    }
+}
