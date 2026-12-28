@@ -111,11 +111,17 @@ collection. A process file-size limit interrupted capture without advancing
 checkpoints. Retry succeeded. Power loss and real disk exhaustion remain
 untested.
 
-The [systemd examples](systemd/) passed static verification with systemd
-255 and 263 and a temporary executable path. The UTC schedule crossed New Year
+The [systemd examples](systemd/) passed static verification with a temporary
+executable path on systemd 255 and 263. The UTC schedule crossed New Year
 correctly. A manual drill used a stale checkpoint and four commits between
 runs. One catch-up restored all five reachable commits. Repeating it reused
 the same snapshot. A competing directory lock caused exit 4.
+
+The [timer drill](scripts/drill-systemd.sh) passed under the systemd 255 user
+manager. A missing source failed the service with exit 2 and left the old
+checkpoint intact. The scheduled run and a missed event caught up to
+snapshots 2 and 3. Both restorations matched the source and passed full fsck.
+This exercised a stopped timer without rebooting.
 
 The [alert tests](alerts_tests.blood) verify local deduplication, redaction,
 recovery and a rejected POST followed by a successful retry on loopback.
@@ -130,9 +136,10 @@ This tested recovery from a copy on the same machine.
 
 - Measure hourly run cost on deployment storage. Set a free-space floor
   and a schedule for the full history scan.
-- Verify the service sandbox, timer persistence and reboot behavior on a
-  separately authorized host. Design isolated Discord delivery with a
-  protected URL, bounded retries and separate acknowledgements.
+- Run the [system drill](README.md#rehearse-a-scheduled-recovery) under
+  the dedicated account. Verify reboot recovery separately.
+- Design isolated Discord delivery with a protected URL, bounded retries
+  and separate acknowledgements.
 - Rehearse recovery from independently administered storage without the
   original service account. Obtain explicit authorization separately for
   real notifications and service deployment.

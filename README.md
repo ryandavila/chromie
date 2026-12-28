@@ -153,6 +153,35 @@ systemd-analyze verify --generators=no --man=no "$units"/chromie-local.*
 systemd-analyze calendar --iterations=3 '*-*-* *:00:00 UTC'
 ```
 
+### Rehearse a scheduled recovery
+
+Build `./chromie` first. On Ubuntu 24.04, run
+`./scripts/drill-systemd.sh --user` to test scheduling with your user
+manager. This mode omits the service account and filesystem sandbox.
+
+For the system sandbox, use a dedicated account. On a new host, run the
+following **once** if the `chromie` user and group are both absent. The
+account persists after the drill. Its home is reserved for future state.
+
+```sh
+sudo useradd --system --user-group --no-create-home \
+  --home-dir /var/lib/chromie --shell /usr/sbin/nologin chromie
+```
+
+Review the [drill](scripts/drill-systemd.sh) and units first. From a trusted
+checkout, run `sudo -v && ./scripts/drill-systemd.sh --system` in one terminal.
+The script uses sudo to stage a temporary binary under `/srv`, run synthetic
+fixtures as `chromie` and manage uniquely named runtime units. The service
+checks that sources are read-only, both stores are writable, the capability
+bounding set is empty and privilege escalation is disabled.
+
+Both modes expect one failed activation with the source offline. They
+check the old checkpoint, run one scheduled backup, stop the timer across
+a second UTC event and restart it to test persistent catch-up. Both copies
+must restore independently and pass `git fsck --full`. The script removes
+the fixtures, runtime units and timer stamp on exit. Journal entries remain.
+No unit is enabled. Reboot recovery requires a separate test.
+
 ## Try an offline plan
 
 After building the binary, run the included synthetic example.
