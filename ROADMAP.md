@@ -1,7 +1,7 @@
 # Chromie roadmap
 
-The next milestone is local backup and restore. Review [the design](DESIGN.md)
-before starting the engine. Each milestone ends with reproducible tests, native execution
+The next milestone is replication to disposable local remotes. Review
+[the design](DESIGN.md) first. Each milestone ends with reproducible tests, native execution
 and a short record of limitations. Use synthetic data and disposable local
 repositories unless a specific live operation has been authorized.
 
@@ -46,15 +46,16 @@ Two overlapping native invocations with the same config and 6,000 synthetic
 records produced one lock winner. This lock covers that configuration inode
 only. Use a stable storage lock before introducing backup writes.
 
-## 3. Local backup and restore
+## 3. Local backup and restore — complete for disposable local sources
 
-- Use disposable Git sources to test empty repositories, multiple branches,
-  lightweight and annotated tags, repeat runs and fast-forwards.
-- Simulate deletion, force-push, moved tags, malicious fast-forwards,
-  corruption, interruption and disk errors. Confirm old snapshots survive
-  garbage collection and restart. Never promote incomplete state.
-- Remove access to the source. Restore an earlier snapshot into a fresh
-  repository. Require full fsck, identical ref maps and matching sample files.
+[Snapshot tests](snapshot_tests.blood) cover empty and repeated captures,
+branches and tags, deletions, rewinds, namespace conflicts, moved tags,
+corruption, a blocked transaction and a failed checkpoint write.
+[Restore tests](restore_tests.blood) recover both sides of divergence and
+restore a deleted file after garbage collection with the source offline.
+Native drills verified SHA-1 and SHA-256 stores across separate processes.
+Real power loss, sustained disk exhaustion and deployment storage remain
+untested. Local commands use explicit paths independent of the planner.
 
 ## 4. Replication and recovery with local remotes
 

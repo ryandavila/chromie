@@ -1,0 +1,64 @@
+namespace chromie
+
+test "restore an earlier snapshot after destructive fast-forward, garbage collection and source loss" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let expected = ref_map(root, "source")?
+        let first = backup_local("$root/source", "$root/store")?
+        let _ = local_git(root, "source", ["rm", "sample.txt"])?
+        let _ = local_git(root, "source", ["commit", "-m", "delete all files"])?
+        let second = backup_local("$root/source", "$root/store")?
+        assert !second.frozen && second.number == 2
+        assert first.observed != second.observed
+        std.sys.Fs.rename("$root/source", "$root/offline")?
+        let _ = local_git(root, "store/repo.git", ["gc"])?
+        restore_local("$root/store", 1, "$root/restored.git")?
+        assert ref_map(root, "restored.git")? == expected
+        assert local_git(root, "restored.git", ["show", "HEAD:sample.txt"])? == "original\n"
+        let _ = local_git(root, "restored.git", ["fsck", "--full"])?
+        assert !std.sys.Fs.exists("$root/restored.git/objects/info/alternates")?
+        let occupied = try restore_local("$root/store", 2, "$root/restored.git")
+        assert occupied.err() == .Some(BackupError.UnsafePath)
+        assert ref_map(root, "restored.git")? == expected
+    }
+}
+
+test "restore honors an empty snapshot and its unborn default branch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = local_git(root, ".", ["init", "-b", "trunk", "source"])?
+        let _ = backup_local("$root/source", "$root/store")?
+        let absent = try restore_local("$root/store", 9, "$root/empty.git")
+        assert absent.err() == .Some(BackupError.UnknownSnapshot)
+        assert !std.sys.Fs.exists("$root/empty.git")?
+        restore_local("$root/store", 1, "$root/empty.git")?
+        assert ref_map(root, "empty.git")? == ""
+        assert local_git(root, "empty.git", ["symbolic-ref", "HEAD"])? == "refs/heads/trunk\n"
+    }
+}
+
+test "divergent history remains recoverable independently of accepted tips" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "left"])?
+        let left = backup_local("$root/source", "$root/store")?
+        let _ = local_git(root, "source", ["update-ref", "refs/heads/main", "HEAD^"])?
+        let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "right"])?
+        let right = backup_local("$root/source", "$root/store")?
+        assert right.frozen && right.accepted == left.accepted
+        assert right.observed != left.observed
+        let _ = local_git(root, "store/repo.git", ["gc"])?
+        restore_local("$root/store", 1, "$root/left.git")?
+        restore_local("$root/store", 2, "$root/right.git")?
+        assert read_refs("$root/left.git", "refs/")? == left.observed
+        assert read_refs("$root/right.git", "refs/")? == right.observed
+    }
+}

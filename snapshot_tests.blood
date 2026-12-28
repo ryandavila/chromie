@@ -1,0 +1,178 @@
+namespace chromie
+
+test "local snapshots preserve empty sources and reuse unchanged observations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = local_git(root, ".", ["init", "-b", "trunk", "source"])?
+        let empty = backup_local("$root/source", "$root/store")?
+        assert empty.number == 1
+        assert empty.observed.is_empty()
+        assert empty.head == "refs/heads/trunk"
+        assert backup_local("$root/source", "$root/store")? == empty
+        let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "start"])?
+        let next = backup_local("$root/source", "$root/store")?
+        assert next.number == 2
+        assert next.accepted == next.observed
+        assert next.accepted.contains("heads/trunk")
+        assert read_refs("$root/store/repo.git", "refs/")? == next.accepted
+    }
+}
+
+test "local deletion retains accepted tips and a rewind freezes all promotion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let original = backup_local("$root/source", "$root/store")?
+        assert original.accepted.len() == 4
+        // All upstream mutations here are confined to the disposable fixture.
+        let _ = local_git(root, "source", ["branch", "-d", "release/one"])?
+        let _ = local_git(root, "source", ["tag", "-d", "light"])?
+        let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "next"])?
+        let next = backup_local("$root/source", "$root/store")?
+        assert next.missing && !next.frozen
+        assert next.observed.len() == 2
+        assert next.accepted.len() == 4
+        assert next.accepted.get("heads/main")? != original.accepted.get("heads/main")?
+        let _ = local_git(root, "source", ["update-ref", "refs/heads/main", "HEAD^"])?
+        let _ = local_git(root, "source", ["branch", "unrelated"])?
+        let rewind = backup_local("$root/source", "$root/store")?
+        assert rewind.frozen
+        assert rewind.accepted == next.accepted
+        assert rewind.observed.contains("heads/unrelated")
+        assert read_refs("$root/store/repo.git", "refs/history/1/")? == original.observed
+        assert read_refs("$root/store/repo.git", "refs/history/3/")? == rewind.observed
+        assert backup_local("$root/source", "$root/store")? == rewind
+    }
+}
+
+test "local moved annotated tag freezes even a valid branch advance" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let original = backup_local("$root/source", "$root/store")?
+        let _ = local_git(root, "source", ["tag", "-fa", "v1", "-m", "changed annotation"])?
+        let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "next"])?
+        let changed = backup_local("$root/source", "$root/store")?
+        assert changed.frozen
+        assert changed.observed.get("tags/v1")? != original.observed.get("tags/v1")?
+        assert changed.accepted == original.accepted
+        assert read_refs("$root/store/repo.git", "refs/")? == original.accepted
+    }
+}
+
+test "local store rejects competing writers, a changed source and unexpected ref edits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let original = backup_local("$root/source", "$root/store")?
+        let busy = {
+            let lock = acquire_lock("$root/store/run.lock")?
+            defer std.sys.Fs.close(move lock)?
+            try backup_local("$root/source", "$root/store")
+        }
+        assert busy.err() == .Some(BackupError.Busy)
+        let other = try backup_local("$root/backup.git", "$root/store")
+        assert other.err() == .Some(BackupError.InvalidStore)
+        let nested = try backup_local("$root/source", "$root/source/nested")
+        assert nested.err() == .Some(BackupError.UnsafePath)
+        let _ = local_git(root, "store/repo.git", ["branch", "unexpected", "main"])?
+        let drift = try backup_local("$root/source", "$root/store")
+        assert drift.err() == .Some(BackupError.Integrity)
+        assert read_refs("$root/store/repo.git", "refs/history/1/")? == original.observed
+    }
+}
+
+test "a blocked ref transaction keeps the previous snapshot and allows safe retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let original = backup_local("$root/source", "$root/store")?
+        let repo = "$root/store/repo.git"
+        let latest = snapshot_oid(repo, "latest")?
+        let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "next"])?
+        // Simulate a stale lock after an interrupted Git writer.
+        let obstruction = "$repo/refs/chromie/latest.lock"
+        std.sys.write_text(obstruction, "fixture")?
+        let failed = try backup_local("$root/source", "$root/store")
+        assert failed.err() == .Some(BackupError.Transaction)
+        assert snapshot_oid(repo, "latest")? == latest
+        assert snapshot_oid(repo, "snapshots/2")?.is_empty()
+        assert read_refs(repo, "refs/")? == original.accepted
+        std.sys.Fs.remove(obstruction)?
+        let recovered = backup_local("$root/source", "$root/store")?
+        assert recovered.number == 2
+        assert recovered.accepted == recovered.observed
+        assert load_snapshot(repo, latest)? == original
+    }
+}
+
+test "corrupt source object blocks capture and preserves previous history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let original = backup_local("$root/source", "$root/store")?
+        let oid = original.observed.get("heads/main")?
+        let corrupt = "$root/source/.git/objects/${oid[0..2]}/${oid[2..oid.len()]}"
+        assert std.sys.Fs.exists(corrupt)?
+        std.sys.write_text(corrupt, "corrupt")?
+        let result = try backup_local("$root/source", "$root/store")
+        assert result.err() == .Some(BackupError.Integrity)
+        let repo = "$root/store/repo.git"
+        verify_objects(repo)?
+        assert load_snapshot(repo, snapshot_oid(repo, "latest")?)? == original
+    }
+}
+
+test "a failed checkpoint write preserves committed history and retry reuses the snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let old = backup_local("$root/source", "$root/store")?
+        let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "next"])?
+        let path = "$root/store/last-verified.json"
+        std.sys.Fs.rename(path, "$root/prior")?
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        let failed = try backup_local("$root/source", "$root/store")
+        assert failed.err() == .Some(BackupError.Storage)
+        let repo = "$root/store/repo.git"
+        assert load_snapshot(repo, snapshot_oid(repo, "snapshots/1")?)? == old
+        let committed = load_snapshot(repo, snapshot_oid(repo, "latest")?)?
+        assert committed.number == 2
+        std.sys.Fs.rename(path, "$root/obstruction")?
+        let retry = backup_local("$root/source", "$root/store")?
+        assert retry == committed
+        assert std.sys.Fs.read_text(path)?.contains("\"snapshot\":2")
+    }
+}
+
+test "a partial clone marker and a conflicting retained branch fail closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let old = backup_local("$root/source", "$root/store")?
+        let _ = local_git(root, "source", ["branch", "-d", "release/one"])?
+        let _ = local_git(root, "source", ["branch", "release"])?
+        let next = backup_local("$root/source", "$root/store")?
+        assert next.frozen && next.missing
+        assert next.accepted == old.accepted
+        std.sys.write_text("$root/source/.git/objects/pack/fixture.promisor", "")?
+        let rejected = try backup_local("$root/source", "$root/store")
+        assert rejected.err() == .Some(BackupError.Source)
+    }
+}

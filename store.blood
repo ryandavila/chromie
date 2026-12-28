@@ -1,0 +1,76 @@
+namespace chromie
+
+// Lock a stable inode in a trusted private directory, never the replaceable state.
+fn acquire_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let metadata = std.sys.Fs.stat_fd(fd)?
+    if metadata.kind != .File || metadata.nlink != 1 || (metadata.mode & 0o077) != 0 {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    move fd
+}
+
+fn private_dir(path: str) needs { std.sys.Fs } fails { BackupError } {
+    let info = std.sys.Fs.stat(path) ?? fail .UnsafePath
+    if info.kind != .Dir || (info.mode & 0o077) != 0 { fail .UnsafePath }
+}
+
+fn checked_path(path: str) needs { std.sys.Fs } fails { BackupError } {
+    if !path.starts_with("/") || path == "/" || path.contains("\n") || path.contains("\r") {
+        fail .UnsafePath
+    }
+    let resolved = std.sys.Fs.resolve(path) ?? fail .UnsafePath
+    if resolved != path { fail .UnsafePath }
+}
+
+fn separate_paths(a: str, b: str) -> bool {
+    a != b && !a.starts_with("$b/") && !b.starts_with("$a/")
+}
+
+fn store_lock(store: str) -> std.os.Fd needs { std.sys.Fs } fails { BackupError } {
+    private_dir(store)?
+    try { acquire_lock("$store/run.lock")? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .Busy,
+        _ => fail .Storage,
+    }
+}
+
+// Git must not silently discover a parent repository or depend on an external object pool.
+fn repo_format(path: str, bare: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    let dir = git_text(path, ["rev-parse", "--absolute-git-dir"])?
+    let git_dir = dir.strip_suffix("\n") ?? fail .InvalidStore
+    if git_dir != path && (bare || git_dir != "$path/.git") { fail .InvalidStore }
+    checked_path(git_dir)?
+    if bare && git_text(path, ["rev-parse", "--is-bare-repository"])? != "true\n" { fail .InvalidStore }
+    for leaf in ["shallow", "objects/info/alternates", "objects/info/http-alternates", "commondir"] {
+        if std.sys.Fs.exists("$git_dir/$leaf") ?? true { fail .InvalidStore }
+    }
+    // Git's fsck can intentionally tolerate missing objects in a partial clone.
+    checked_path("$git_dir/objects")?
+    let packs = std.sys.Fs.list("$git_dir/objects/pack") ?? fail .InvalidStore
+    for pack in packs {
+        if pack.name.ends_with(".promisor") { fail .InvalidStore }
+    }
+    let format = git_text(path, ["rev-parse", "--show-object-format"])?.trim()
+    if format != "sha1" && format != "sha256" { fail .InvalidStore }
+    format
+}
+
+fn prepare_store(store: str, source: str, format: str) needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    let repo = "$store/repo.git"
+    let marker = "$store/source"
+    if std.sys.Fs.exists(marker) ?? fail .Storage {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(marker, 4096) ?? fail .InvalidStore
+        if (bytes.to_str() ?? fail .InvalidStore) != source { fail .InvalidStore }
+    } else {
+        let entries = std.sys.Fs.list(store) ?? fail .Storage
+        if entries.len() != 1 || entries[0].name != "run.lock" { fail .InvalidStore }
+        std.sys.Fs.create_dir_mode(repo, 0o700) ?? fail .Storage
+        init_bare(repo, format)?
+        std.sys.write_text(marker, source) ?? fail .Storage
+    }
+    private_dir(repo)?
+    if repo_format(repo, true)? != format { fail .InvalidStore }
+}

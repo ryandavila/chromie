@@ -1,0 +1,162 @@
+namespace chromie
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+struct Snapshot {
+    number: u64,
+    observed_ns: i64,
+    format: str,
+    head: str,
+    observed: std.Map<str, str>,
+    accepted: std.Map<str, str>,
+    frozen: bool,
+    missing: bool,
+}
+
+fn snapshot_oid(repo: str, name: str) -> str needs { std.sys.Process } fails { BackupError } {
+    let value = git_text(repo, ["for-each-ref", "--format=%(objectname)", "refs/chromie/$name"])?.trim()
+    if !value.is_empty() && !valid_oid(value) { fail .Integrity }
+    value
+}
+
+fn load_snapshot(repo: str, oid: str) -> Snapshot needs { std.sys.Process } fails { BackupError } {
+    if !valid_oid(oid) { fail .Integrity }
+    let json = git_text(repo, ["cat-file", "blob", oid.clone()])?
+    let snapshot = std.json.decode<Snapshot>(json) ?? fail .Integrity
+    let n = snapshot.number
+    if n == 0 || snapshot_oid(repo, "snapshots/$n")? != oid { fail .Integrity }
+    if read_refs(repo, "refs/history/$n/")? != snapshot.observed { fail .Integrity }
+    snapshot
+}
+
+// A previously retained branch "topic" can conflict with a new "topic/sub".
+fn namespace_conflict(name: str, refs: std.Map<str, str>) -> bool {
+    for i in 0..name.len() {
+        if name.byte(i) == '/' && refs.contains(name[0..i]) { return true }
+    }
+    false
+}
+
+fn decide_updates(repo: str, mut snapshot: Snapshot) needs { std.sys.Process } fails { BackupError } {
+    let proposed = snapshot.accepted.clone()
+    for name in snapshot.accepted.keys_view() {
+        if !snapshot.observed.contains(name) {
+            snapshot.missing = true
+            if namespace_conflict(name, snapshot.observed) { snapshot.frozen = true }
+        }
+    }
+    for name in snapshot.observed.keys_view() {
+        let oid = snapshot.observed.get(name) ?? fail .Integrity
+        if snapshot.accepted.get_view(name) is .Some(old) {
+            if old == oid { continue }
+            if name.starts_with("tags/") || !is_ancestor(repo, old, oid)? { snapshot.frozen = true }
+        } else if namespace_conflict(name, snapshot.accepted) {
+            snapshot.frozen = true
+        }
+        proposed.insert(name.clone(), oid)
+    }
+    if !snapshot.frozen { snapshot.accepted = move proposed }
+}
+
+// Record the manifest as a Git blob. Its create-only ref, historical tips,
+// accepted fast-forwards and latest pointer share one ref transaction.
+fn commit_snapshot(repo: str, incoming: str, previous: str, old: std.Map<str, str>, snapshot: Snapshot)
+    needs { std.sys.Process } fails { BackupError } {
+    let json = std.json.encode(snapshot)
+    if json.len() > 8_388_608 { fail .Transaction }
+    let oid = git_input(repo, ["hash-object", "-w", "--stdin"], json)?
+    if !valid_oid(oid) { fail .Transaction }
+    let n = snapshot.number
+    let batch = "start\ncreate refs/chromie/snapshots/$n $oid\n"
+    if previous.is_empty() {
+        batch.push("create refs/chromie/latest $oid\n")
+    } else {
+        batch.push("update refs/chromie/latest $oid $previous\n")
+    }
+    for name in snapshot.observed.keys_view() {
+        let tip = snapshot.observed.get(name) ?? fail .Integrity
+        batch.push("create refs/history/$n/$name $tip\n")
+        batch.push("delete $incoming$name $tip\n")
+    }
+    for name in snapshot.accepted.keys_view() {
+        let tip = snapshot.accepted.get(name) ?? fail .Integrity
+        if old.get_view(name) is .Some(before) {
+            if tip != before { batch.push("update refs/$name $tip $before\n") }
+        } else {
+            batch.push("create refs/$name $tip\n")
+        }
+    }
+    batch.push("prepare\ncommit\n")
+    let _ = git_input(repo, ["update-ref", "--no-deref", "--stdin"], batch)?
+    if snapshot_oid(repo, "latest")? != oid || load_snapshot(repo, oid)? != snapshot
+        || read_refs(repo, "refs/")? != snapshot.accepted { fail .Integrity }
+}
+
+fn capture_refs(repo: str, source: str, incoming: str, snapshot: Snapshot)
+    needs { std.sys.Process } fails { BackupError } {
+    if !read_refs(repo, incoming)?.is_empty() { fail .Integrity }
+    let _ = git_text(repo, [
+        "fetch", "--atomic", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+        "--no-recurse-submodules", "--", source.clone(),
+        "refs/heads/*:${incoming}heads/*", "refs/tags/*:${incoming}tags/*",
+    ])?
+    if read_refs(repo, incoming)? != snapshot.observed || read_refs(source, "refs/")? != snapshot.observed
+        || git_text(source, ["symbolic-ref", "HEAD"])?.trim() != snapshot.head { fail .Capture }
+    verify_objects(repo)?
+}
+
+fn backup_local(source: str, store: str) -> Snapshot
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BackupError } {
+    checked_path(source)?
+    checked_path(store)?
+    if !separate_paths(source, store) { fail .UnsafePath }
+    let format = repo_format(source, false) ?? fail .Source
+    verify_objects(source)?
+    if !(std.sys.Fs.exists(store) ?? fail .Storage) {
+        std.sys.Fs.create_dir_mode(store, 0o700) ?? fail .Storage
+    } else if !(std.sys.Fs.exists("$store/run.lock") ?? fail .Storage) {
+        let entries = std.sys.Fs.list(store) ?? fail .Storage
+        if !entries.is_empty() { fail .InvalidStore }
+    }
+    let lock = store_lock(store)?
+    defer std.sys.Fs.close_quiet(move lock)
+    prepare_store(store, source, format)?
+    let result = capture_snapshot("$store/repo.git", source, format)?
+    // A failed checkpoint write never rolls back a verified Git transaction.
+    // An unchanged retry can refresh this timestamp without a new snapshot.
+    let checked = std.sys.Clock.wall().ns
+    let checkpoint = "{\"snapshot\":${result.number},\"checked_ns\":$checked}\n"
+    std.sys.write_text("$store/last-verified.json", checkpoint) ?? fail .Storage
+    result
+}
+
+fn capture_snapshot(repo: str, source: str, format: str) -> Snapshot
+    needs { std.sys.Process, std.sys.Clock } fails { BackupError } {
+    verify_objects(repo)?
+    let old = read_refs(repo, "refs/")?
+    let previous = snapshot_oid(repo, "latest")?
+    let head = git_text(source, ["symbolic-ref", "HEAD"])?.trim()
+    if !head.starts_with("refs/heads/") { fail .Source }
+    let refs = read_refs(source, "refs/")?
+    let number: u64 = 1
+    if previous.is_empty() {
+        if !old.is_empty() || !git_text(repo, ["for-each-ref", "refs/history/", "refs/chromie/"])?.is_empty() {
+            fail .Integrity
+        }
+    } else {
+        let last = load_snapshot(repo, previous)?
+        if last.accepted != old || last.format != format || last.number == std.u64.MAX { fail .Integrity }
+        if last.head == head && last.observed == refs { return last }
+        number = last.number + 1
+    }
+    let now = std.sys.Clock.wall().ns
+    let incoming = "refs/incoming/$now/"
+    let snapshot = Snapshot {
+        number, observed_ns: now, format: format.clone(), head, observed: refs, accepted: old.clone(),
+        frozen: false, missing: false,
+    }
+    capture_refs(repo, source, incoming, snapshot)?
+    decide_updates(repo, mut snapshot)?
+    commit_snapshot(repo, incoming, previous, old, snapshot)?
+    snapshot
+}

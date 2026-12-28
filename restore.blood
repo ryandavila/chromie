@@ -1,0 +1,40 @@
+namespace chromie
+
+// Restore exactly the observed refs, including historical states that were
+// deliberately withheld from the accepted branch and tag set.
+fn restore_local(store: str, number: u64, target: str)
+    needs { std.sys.Process, std.sys.Fs } fails { BackupError } {
+    checked_path(store)?
+    checked_path(target)?
+    if !separate_paths(store, target) || (std.sys.Fs.exists(target) ?? true) { fail .UnsafePath }
+    let repo = "$store/repo.git"
+    private_dir(store)?
+    private_dir(repo)?
+    let lock = store_lock(store)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let format = repo_format(repo, true)?
+    let oid = snapshot_oid(repo, "snapshots/$number")?
+    if oid.is_empty() { fail .UnknownSnapshot }
+    let snapshot = load_snapshot(repo, oid)?
+    if snapshot.number != number || snapshot.format != format || !snapshot.head.starts_with("refs/heads/") {
+        fail .Integrity
+    }
+    let _ = git_text(repo, ["check-ref-format", snapshot.head.clone()]) ?? fail .Integrity
+
+    // mkdir is exclusive. A later failure can leave an incomplete private
+    // directory, but cannot overwrite a previous restore or an existing clone.
+    std.sys.Fs.create_dir_mode(target, 0o700) ?? fail .Storage
+    init_bare(target, format)?
+    if !snapshot.observed.is_empty() {
+        let _ = git_text(target, [
+            "fetch", "--atomic", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+            "--no-recurse-submodules", "--", repo,
+            "refs/history/$number/heads/*:refs/heads/*",
+            "refs/history/$number/tags/*:refs/tags/*",
+        ])?
+    }
+    let _ = git_text(target, ["symbolic-ref", "HEAD", snapshot.head.clone()])?
+    verify_objects(target)?
+    if read_refs(target, "refs/")? != snapshot.observed ||
+        git_text(target, ["symbolic-ref", "HEAD"])?.trim() != snapshot.head { fail .Integrity }
+}

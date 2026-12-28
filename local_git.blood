@@ -1,0 +1,85 @@
+namespace chromie
+
+// Commands in this module operate on trusted local Git directories only.
+@derive(Eq, Copy)
+enum BackupError { UnsafePath, InvalidStore, Source, Capture, Integrity, Transaction, Busy, Storage, UnknownSnapshot }
+
+fn backup_command(dir: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_ALLOW_PROTOCOL=file", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1",
+    ])
+    for setting in ["core.hooksPath=/dev/null", "credential.helper=", "gc.auto=0",
+                    "maintenance.auto=false", "core.fsync=all", "fetch.fsckObjects=true"] {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, setting)
+    }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    cmd
+}
+
+fn git_text(dir: str, args: [str]) -> str needs { std.sys.Process } fails { BackupError } {
+    run_text(backup_command(dir, args), 8_388_608) ?? fail .Capture
+}
+
+// Only hash-object and update-ref use this pipe. Neither receives a shell command.
+fn git_input(dir: str, args: [str], input: str) -> str needs { std.sys.Process } fails { BackupError } {
+    let cmd = backup_command(dir, args)
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd) ?? fail .Transaction
+    try { std.sys.PipeChild.write_all(mut child, input)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.PipeChild.abort(move child)
+            fail .Transaction
+        },
+    }
+    let output = std.sys.PipeChild.close(move child) ?? fail .Transaction
+    if output.timed_out || output.status != (std.sys.Exit.Code { code: 0 }) { fail .Transaction }
+    output.stdout.trim()
+}
+
+fn valid_oid(oid: str) -> bool {
+    (oid.len() == 40 || oid.len() == 64) && std.enc.is_lower_hex(oid)
+}
+
+fn verify_objects(dir: str) needs { std.sys.Process } fails { BackupError } {
+    let _ = git_text(dir, ["fsck", "--full", "--no-dangling"]) ?? fail .Integrity
+}
+
+fn init_bare(dir: str, format: str) needs { std.sys.Process } fails { BackupError } {
+    if format != "sha1" && format != "sha256" { fail .InvalidStore }
+    let _ = git_text(dir, ["init", "--bare", "--template=", "--initial-branch=main", "--object-format=$format"])?
+}
+
+
+// Keys are always heads/... or tags/... regardless of where Git stores them.
+fn read_refs(dir: str, prefix: str) -> std.Map<str, str> needs { std.sys.Process } fails { BackupError } {
+    let output = git_text(dir, [
+        "for-each-ref", "--format=%(objectname) %(refname)", "${prefix}heads/", "${prefix}tags/",
+    ])?
+    let refs = std.Map.new<str, str>()
+    for line in output.lines() {
+        let pair = line.split_once(" ") ?? fail .Integrity
+        let name = pair.after.strip_prefix(prefix) ?? fail .Integrity
+        if !valid_oid(pair.before) || !(name.starts_with("heads/") || name.starts_with("tags/")) {
+            fail .Integrity
+        }
+        refs.insert(name, pair.before.clone())
+    }
+    refs
+}
+
+fn is_ancestor(dir: str, old: str, new: str) -> bool needs { std.sys.Process } fails { BackupError } {
+    let cmd = backup_command(dir, ["merge-base", "--is-ancestor", old.clone(), new.clone()])
+    try {
+        let _ = run_text(cmd, 4096)?
+        true
+    } catch {
+        CommandError.Exited { code: 1 } => false,
+        _ => fail .Integrity,
+    }
+}

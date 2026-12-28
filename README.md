@@ -6,14 +6,57 @@ Linux job that reads GitHub, keeps local bare backups and updates explicitly
 mapped private Tangled repositories. Development machines can keep pushing
 to GitHub as usual.
 
-**Chromie can validate a configuration and plan backups offline.** It needs
-no credentials, contacts no remotes and creates no backups. Running it
-without arguments still checks Git's version with a five-second timeout.
+**Chromie can back up and restore local Git repositories.** It also
+validates configuration and plans backups from offline fixtures. Running
+without arguments checks Git's version. GitHub discovery, Tangled replication
+and scheduling are still planned. Keep an independent backup while testing.
 
-The proposed design keeps historical branch and tag snapshots locally.
-A force-push, deletion or compromised upstream must leave older restore
-points available. See [DESIGN.md](DESIGN.md) for failure and recovery
-semantics and [ROADMAP.md](ROADMAP.md) for the next experiments.
+## Try a local recovery drill
+
+Build the binary first. This example uses only a disposable source and
+private storage, with no credentials or provider access.
+
+```sh
+(
+  set -eu
+  umask 077
+  root=$(mktemp -d)
+  root=$(realpath "$root")
+  export HOME="$root" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+  export GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0
+  git init --template= -b main "$root/source"
+  echo original > "$root/source/sample.txt"
+  git -C "$root/source" add sample.txt
+  git -C "$root/source" -c user.name=Fixture -c user.email=fixture@example.invalid commit -m first
+  ./chromie backup-local "$root/source" "$root/store"
+  mv "$root/source" "$root/offline"
+  ./chromie restore-local "$root/store" 1 "$root/restored.git"
+  git -C "$root/restored.git" fsck --full
+  git -C "$root/restored.git" show HEAD:sample.txt
+)
+```
+
+The final command should print `original`. The drill leaves the temporary
+directory in place. To list available numbers in a store, run
+`git -C "$store/repo.git" for-each-ref --format='%(refname:strip=3)' refs/chromie/snapshots/`.
+
+- `backup-local SOURCE STORE` takes separate canonical absolute paths.
+  Use a trusted local repository with symbolic HEAD and a new or empty
+  private directory (mode 0700). Reuse the same paths for subsequent runs.
+  The store binds to the source path. These commands work independently of
+  the offline config and never push. Only committed branches and tags are
+  captured. Uncommitted work, LFS payloads and submodule repositories are
+  outside the snapshot.
+- `restore-local STORE NUMBER TARGET` restores the exact observed snapshot
+  into a new bare repository. The target must not exist. A frozen snapshot
+  may contain suspect history, so choose a trusted number. Use the result
+  only after successful exit. A failed restore may leave a partial directory.
+- Exit 0 means success. Backup exit 2 means a snapshot needs review.
+  `frozen` flags blocked promotion and `missing` flags retained refs absent
+  from the source. Exit 3 means failure and 4 means lock contention.
+
+See [DESIGN.md](DESIGN.md) for failure semantics and [ROADMAP.md](ROADMAP.md)
+for remaining validation.
 
 ## Try an offline plan
 

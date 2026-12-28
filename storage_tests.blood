@@ -69,18 +69,6 @@ test "failed directory sync reports that replacement already happened" {
     }
 }
 
-// Lock a stable inode in a trusted private directory, never the replaceable state.
-fn acquire_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
-    errdefer std.sys.Fs.close_quiet(move fd)
-    let metadata = std.sys.Fs.stat_fd(fd)?
-    if metadata.kind != .File || metadata.nlink != 1 || (metadata.mode & 0o077) != 0 {
-        fail std.sys.IoError { kind: .Denied, path: path.clone() }
-    }
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-    move fd
-}
-
 fn check_lock(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = acquire_lock(path)?
     std.sys.Fs.close(move fd)?

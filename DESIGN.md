@@ -1,7 +1,7 @@
 # Chromie design
 
-The Git version probe, configuration validation and offline planner are
-implemented. Provider access, storage and replication are proposed.
+Local snapshot capture, recovery, configuration validation and offline
+planning are implemented. Provider access and replication are proposed.
 
 ## What survives a bad sync?
 
@@ -168,6 +168,36 @@ and body separately, reject malformed UTF-8 before text conversion and repeat
 certificate checks through the integrated client on the deployment host.
 A Discord webhook needs a separate design for keeping
 the entire URL private. The executable has no curl dependency today.
+
+## Local implementation
+
+Each explicit source has its own private store. `source` records its
+canonical path, `run.lock` serializes backup and restore, and `repo.git`
+holds the bare object store. This assumes trusted directories and local
+Git configuration. Path equality cannot detect a different repository
+installed at the same location. Provider mode will also need stable IDs.
+
+[Snapshot capture](snapshot.blood) stages the JSON manifest as a Git blob.
+One `update-ref --stdin` transaction creates its numbered ref under
+`refs/chromie/snapshots/`, creates the matching `refs/history/<number>/`
+refs, advances safe tips and `refs/chromie/latest`, and drops only that
+run's temporary incoming refs. The manifest contains the observed and
+accepted maps, symbolic HEAD, format, time and review flags. Old numbers
+remain available. Unchanged observations reuse the latest number.
+
+The next run checks the latest manifest against history and accepted refs.
+It stops on a mismatch. Failed attempts may leave isolated incoming refs
+that require inspection. After verification, `last-verified.json` records
+the snapshot number and check time. Failure to write it returns an error.
+Retrying can refresh it without changing Git history. The checkpoint is
+advisory. The numbered manifests and their refs drive [restoration](restore.blood).
+
+Use trusted, self-contained repositories. The current implementation rejects
+shallow stores, alternates, linked worktrees and promisor pack markers.
+Git commands have a 120-second deadline. Ref listings and manifests must
+fit in 8 MiB each. The source's symbolic HEAD is recorded even if unborn.
+Manual edits, power loss and disk damage can still require intervention.
+Use a separate copy for independent recovery.
 
 ## One repository, one run
 
