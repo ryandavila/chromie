@@ -1,7 +1,8 @@
 # Chromie design
 
 Local snapshot capture, replication, recovery, configuration validation
-and offline planning are implemented. Provider access is proposed.
+and planning are implemented. GitHub discovery has synthetic coverage only.
+All provider writes remain disabled.
 
 ## What survives a bad sync?
 
@@ -158,16 +159,18 @@ An owner mismatch invalidates the entire input.
   client. This avoids adding Blood's separate HTTP package while evaluating
   the proposed transport. Native Git handles Git HTTPS.
 
-For GitHub, the proposed curl client would require HTTPS, certificate and
-hostname verification, no redirects, a fixed API origin and an isolated
-environment. Pass the authorization header on stdin, never in arguments.
-Reconstruct the next request from validated pagination fields. The tests
-use one synthetic next link, a 1 KiB body limit and plain HTTP on loopback.
-Before production, validate real multi-relation Link headers, bound headers
-and body separately, reject malformed UTF-8 before text conversion and repeat
-certificate checks through the integrated client on the deployment host.
-A Discord webhook needs a separate design for keeping
-the entire URL private. The executable has no curl dependency today.
+The [GitHub adapter](github_http.blood) uses system curl with default
+certificate and hostname verification, HTTPS only, no redirects, a fixed
+API origin and an isolated environment. The authorization header goes
+through stdin. Only validated page numbers influence subsequent requests.
+Check [the authenticated account](https://docs.github.com/en/rest/users/users#get-the-authenticated-user)
+first. Stop at 100 pages of 100 repositories. Bound each request to 15
+seconds in curl and 17 seconds in Blood. Reject invalid UTF-8, bodies over
+4 MiB and curl status plus header JSON over 64 KiB. Discard the whole
+inventory on error. Pagination cannot guarantee a consistent point in
+time across concurrent renames and transfers. Repeat certificate checks on
+the deployment host and verify real Link headers before production.
+A Discord webhook needs a separate design for keeping its entire URL private.
 
 ## Local implementation
 

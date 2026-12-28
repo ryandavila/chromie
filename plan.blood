@@ -34,8 +34,7 @@ struct Inventory {
 @derive(Eq, Copy)
 enum InventoryError { InvalidJson, Incomplete, WrongOwner, InvalidRecord, Conflict }
 
-fn inventory_records(owner: str, text: str) -> std.Map<u64, RepositoryRecord> fails { InventoryError } {
-    let inventory = std.json.decode<Inventory>(text) ?? fail .InvalidJson
+fn inventory_records(owner: str, inventory: Inventory) -> std.Map<u64, RepositoryRecord> fails { InventoryError } {
     if inventory.owner != owner { fail .WrongOwner }
     if !inventory.complete || inventory.page_count == 0 || inventory.page_count != inventory.pages.len() {
         fail .Incomplete
@@ -91,7 +90,12 @@ fn decide(config: Config, name: str, expected: Option<str>, reused: bool) -> Act
 }
 
 fn build_plan(config: Config, text: str) -> Plan fails { InventoryError } {
-    let records = inventory_records(config.owner, text)?
+    let inventory = std.json.decode<Inventory>(text) ?? fail .InvalidJson
+    plan_inventory(config, inventory)?
+}
+
+fn plan_inventory(config: Config, inventory: Inventory) -> Plan fails { InventoryError } {
+    let records = inventory_records(config.owner, inventory)?
     let expected = std.Map.new<u64, str>()
     let configured_ids = std.Map.new<str, u64>()
     let ids = records.keys()

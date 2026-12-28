@@ -67,6 +67,11 @@ with both source and primary offline. Only the accepted map is replicated.
 
 ## 5. Provider validation under separate authorization
 
+`plan-github` is ready for controlled read-only validation. The
+[synthetic tests](github_tests.blood) cover authenticated identity,
+multi-relation pagination, interrupted discovery, unsafe credential input,
+strict response decoding and a loopback curl exchange. No live checks yet.
+
 - Verify read-only GitHub discovery and fetch, private coverage and token
   rotation. Compare the inventory against a known list.
 - Verify direct repository-DID resolution, private visibility, object format,

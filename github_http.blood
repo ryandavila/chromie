@@ -1,0 +1,123 @@
+namespace chromie
+
+fn read_token(path: str) -> str needs { std.sys.Fs } fails { DiscoveryError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .Credential
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? fail .Credential
+    if info.kind != .File || info.nlink != 1 || (info.mode & 0o077) != 0 { fail .Credential }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 1024) ?? fail .Credential
+    let text = bytes.to_str() ?? fail .Credential
+    let token = text.strip_suffix("\n") ?? text
+    if token.is_empty() { fail .Credential }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { fail .Credential }
+    }
+    token
+}
+
+fn api_command(endpoint: Endpoint) -> std.sys.Command {
+    let route = match endpoint {
+        .Account => "/user",
+        .Repositories { page } => "/user/repos?affiliation=owner&visibility=all&per_page=100&page=$page",
+    }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    for arg in ["--disable", "--silent", "--globoff", "--noproxy", "*", "--proto", "=https",
+                "--connect-timeout", "5", "--max-time", "15", "--max-filesize", "4194304",
+                "--header", "Accept: application/vnd.github+json", "--header", "@-",
+                "--write-out", "\nCHROMIE:%{response_code}\n%{header_json}", "https://api.github.com$route"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, 17_000_000_000)
+    cmd
+}
+
+@derive(std.Json)
+struct ApiHeaders { link: Option<std.Vec<str>> }
+
+fn api_response(status: std.sys.Exit, output: str) -> ApiResponse fails { DiscoveryError } {
+    match status {
+        .Code { code: 0 } => (),
+        .Code { code: 28 } => fail .Timeout,
+        .Code { code: 63 } => fail .Limit,
+        _ => fail .Transfer,
+    }
+    let parts = std.text.rsplit_once(output, "\nCHROMIE:") ?? fail .Response
+    if parts.before.len() > 4_194_304 || parts.after.len() > 65_536 { fail .Limit }
+    let meta = std.text.split_once(parts.after, "\n") ?? fail .Response
+    match meta.before {
+        "200" => (),
+        "401" => fail .Auth,
+        "403" => fail .Forbidden,
+        "429" => fail .RateLimit,
+        _ => fail .Http,
+    }
+    let headers = std.json.decode<ApiHeaders>(meta.after) ?? fail .Response
+    ApiResponse { body: parts.before, links: headers.link ?? [] }
+}
+
+fn start_request(cmd: std.sys.Command, token: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { DiscoveryError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }) ?? fail .Transfer
+    try {
+        std.sys.IoChild.write_all(mut child, "Authorization: Bearer $token\n")?
+        std.sys.IoChild.close_stdin(mut child)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            fail .Transfer
+        },
+    }
+    move child
+}
+
+fn finish_request(move child: std.sys.IoChild) -> ApiResponse
+    needs { std.sys.Process } fails { DiscoveryError } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        while std.sys.IoChild.read_stdout_within(mut child, mut bytes, 17_000_000_000)? != 0 {
+            if bytes.len() > 4_194_304 + 65_536 + 9 { break }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.IoChild.abort(move child)
+            if kind == .TimedOut { fail .Timeout }
+            fail .Transfer
+        },
+    }
+    if bytes.len() > 4_194_304 + 65_536 + 9 {
+        std.sys.IoChild.abort(move child)
+        fail .Limit
+    }
+    let status = try { std.sys.IoChild.wait(move child)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout,
+        _ => fail .Transfer,
+    }
+    api_response(status, bytes.to_str() ?? fail .Response)?
+}
+
+layer GitHubCurl(token: str): GitHub needs { std.sys.Process } {
+    fn request(endpoint: Endpoint) -> ApiResponse fails { DiscoveryError } {
+        let child = start_request(api_command(endpoint), token)?
+        finish_request(move child)?
+    }
+}
+
+fn discovery_message(error: DiscoveryError) -> str {
+    match error {
+        .Credential => "invalid or inaccessible private token file",
+        .Transfer => "GitHub transfer failed",
+        .Timeout => "GitHub request timed out",
+        .Limit => "GitHub inventory limit exceeded",
+        .Auth => "GitHub authentication failed",
+        .Forbidden => "GitHub access forbidden or rate limited",
+        .RateLimit => "GitHub rate limit reached",
+        .Http => "unexpected GitHub HTTP status",
+        .Response => "invalid GitHub response",
+        .Identity => "GitHub owner mismatch",
+        .Pagination => "invalid GitHub pagination",
+    }
+}

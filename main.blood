@@ -51,30 +51,47 @@ fn print_line(line: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-// Lock the input descriptor throughout offline work. No state directory
-// or lock file needs to exist for these read-only commands.
+struct LockedConfig { fd: std.os.Fd, config: Config }
+@derive(Copy)
+enum InputError { Busy, Unreadable, Invalid { reason: ConfigError } }
+
+fn locked_config(path: str) -> LockedConfig needs { std.sys.Fs } fails { InputError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .Unreadable
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let metadata = std.sys.Fs.stat_fd(fd) ?? fail .Unreadable
+    if metadata.kind != .File { fail .Unreadable }
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .Busy,
+        _ => fail .Unreadable,
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 1_048_576) ?? fail .Unreadable
+    let text = bytes.to_str() ?? fail .Unreadable
+    let config = try { decode_config(text)? } catch {
+        reason => fail .Invalid { reason },
+    }
+    LockedConfig { fd: move fd, config }
+}
+
+fn input_failure(error: InputError) -> u8 needs { std.sys.Stdio } {
+    match error {
+        .Busy => {
+            std.sys.Stdio.eprintln("chromie: configuration in use")
+            4
+        },
+        .Unreadable => fatal("cannot read configuration"),
+        .Invalid { reason } => fatal("configuration: ${config_message(reason)}"),
+    }
+}
+
 fn offline(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let usage = "usage: chromie [check-config CONFIG | plan CONFIG INVENTORY | backup-local SOURCE STORE | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET]"
+    let usage = "usage: chromie [check-config CONFIG | plan CONFIG INVENTORY | plan-github CONFIG TOKEN_FILE | backup-local SOURCE STORE | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET]"
     if args.len == 1 && args[0] == "--help" { return print_line(usage) }
     let planning = args.len == 3 && args[0] == "plan"
     if !planning && (args.len != 2 || args[0] != "check-config") { return fatal(usage) }
-
-    let fd = std.sys.Fs.open(args[1], .ReadNonBlockNoFollow) ?? return fatal("cannot open configuration")
+    let LockedConfig { fd, config } = try { locked_config(args[1])? } catch {
+        error => return input_failure(error),
+    }
     defer std.sys.Fs.close_quiet(move fd)
-    let metadata = std.sys.Fs.stat_fd(fd) ?? return fatal("cannot inspect configuration")
-    if metadata.kind != .File { return fatal("configuration must be a regular file") }
-    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => {
-            std.sys.Stdio.eprintln("chromie: configuration in use")
-            return 4
-        },
-        std.sys.IoError { .. } => return fatal("cannot lock configuration"),
-    }
-    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 1_048_576) ?? return fatal("cannot read configuration")
-    let text = bytes.to_str() ?? return fatal("configuration must be UTF-8")
-    let config = try { decode_config(text)? } catch {
-        error => return fatal("configuration: ${config_message(error)}"),
-    }
     if !planning { return print_line("configuration valid (version ${config.version})") }
     let input = std.sys.Fs.read_regular_bounded_nofollow(args[2], 16_777_216) ?? return fatal("cannot read inventory")
     let inventory = input.to_str() ?? return fatal("inventory must be UTF-8")
@@ -85,6 +102,10 @@ fn offline(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         InventoryError.InvalidRecord => return fatal("invalid repository identity"),
         InventoryError.Conflict => return fatal("conflicting repository identities"),
     }
+    print_plan(plan)
+}
+
+fn print_plan(plan: Plan) -> u8 needs { std.sys.Stdio } {
     if print_line(std.json.encode(plan)) != 0 { return 3 }
     if plan.review { 2 } else { 0 }
 }
@@ -92,6 +113,21 @@ fn offline(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let args = std.os.args()
     if args.is_empty() { return probe(git_version_command()) }
+    if args.len() == 3 && args[0] == "plan-github" {
+        let LockedConfig { fd, config } = try { locked_config(args[1])? } catch {
+            error => return input_failure(error),
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let token = try { read_token(args[2])? } catch {
+            error => return fatal(discovery_message(error)),
+        }
+        provide { GitHubCurl(token) } {
+            let plan = try { discover(config)? } catch {
+                error => return fatal(discovery_message(error)),
+            }
+            return print_plan(plan)
+        }
+    }
     if args.len() == 3 && args[0] == "backup-local" { return run_backup(args[1], args[2]) }
     if args.len() == 3 && args[0] == "replicate-local" {
         let number = try { replicate_local(args[1], args[2])? } catch {

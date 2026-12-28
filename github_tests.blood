@@ -1,0 +1,145 @@
+namespace chromie
+
+fn fixture_link(number: u64, rel: str) -> str {
+    "<https://api.github.com/user/repos?visibility=all&page=$number&affiliation=owner&per_page=100>; rel=\"$rel\""
+}
+
+layer Pages: GitHub {
+    fn request(endpoint: Endpoint) -> ApiResponse fails { DiscoveryError } {
+        match endpoint {
+            .Account => ApiResponse { body: r#"{"login":"fixture"}"#, links: [] },
+            .Repositories { page: 1 } => ApiResponse {
+                body: r#"[{"id":2,"full_name":"fixture/new","private":false,"owner":{"login":"fixture"}}]"#,
+                links: ["${fixture_link(2, "next")}, ${fixture_link(2, "last")}"],
+            },
+            .Repositories { page: 2 } => ApiResponse {
+                body: r#"[{"id":9007199254740993,"full_name":"fixture/example","private":true,"owner":{"login":"fixture"}}]"#,
+                links: [fixture_link(1, "prev"), fixture_link(1, "first")],
+            },
+            _ => fail .Pagination,
+        }
+    }
+}
+
+test "GitHub discovery checks identity and feeds every page to the redacted planner" {
+    provide { Pages } {
+        let config = decode_config(sample_config())?
+        let plan = discover(config)?
+        assert std.json.encode(plan) == r#"{"dry_run":true,"review":true,"repositories":[{"id":"2","action":"unmapped"},{"id":"9007199254740993","action":"would_backup"}]}"#
+        config.owner = "another"
+        assert (try discover(config)) == .Err(.Identity)
+    }
+}
+
+layer InterruptedPages: GitHub needs { GitHub } {
+    fn request(endpoint: Endpoint) -> ApiResponse fails { DiscoveryError } {
+        if endpoint == (.Repositories { page: 2 }) { fail .RateLimit }
+        GitHub.request(endpoint)?
+    }
+}
+
+test "an interrupted inventory cannot produce a partial plan" {
+    provide { Pages, InterruptedPages } {
+        let config = decode_config(sample_config())?
+        assert (try discover(config)) == .Err(.RateLimit)
+    }
+}
+
+test "pagination rejects missing, duplicated, redirected or skipped continuations" {
+    let next = fixture_link(2, "next")
+    for bad in [next.replace("github.com", "example.invalid"), next.replace("https:", "http:"),
+                next.replace("owner", "collaborator"), next.replace("page=2", "page=3"),
+                next.replace("page=2", "page=2&page=2"), "$next,$next", ""] {
+        let last: Option<u64> = .None
+        assert (try next_page([bad.clone()], 1, mut last)) == .Err(.Pagination)
+    }
+    let end: Option<u64> = .None
+    assert next_page([next, fixture_link(3, "last")], 1, mut end)?
+    assert (try next_page([], 2, mut end)) == .Err(.Pagination)
+    assert (try next_page([fixture_link(4, "last")], 2, mut end)) == .Err(.Pagination)
+    let unknown: Option<u64> = .None
+    assert (try next_page([fixture_link(101, "next")], 100, mut unknown)) == .Err(.Limit)
+}
+
+test "private credential input rejects unsafe paths, injection and oversized strings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("token")?
+        let link = dir.join("link")?
+        std.sys.Fs.symlink(path, link)?
+        let staged = stage_state(path, "fixture-only\n")?
+        std.sys.AtomicFile.commit_durable_staged(move staged, .Stable)?
+        assert read_token(path)? == "fixture-only"
+        assert (try read_token(link)).err() == .Some(DiscoveryError.Credential)
+        let _ = run_text(fixture("/usr/bin/chmod", ["0644", path.clone()]), 32)?
+        assert (try read_token(path)).err() == .Some(DiscoveryError.Credential)
+        for bad in ["", "first\r\nOther: second", "first\nsecond", " ", std.text.repeat("x", 1025)] {
+            let file = stage_state(path, bad)?
+            std.sys.AtomicFile.commit_durable_staged(move file, .Stable)?
+            assert (try read_token(path)).err() == .Some(DiscoveryError.Credential)
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "curl adapter uses piped auth and preserves multiple Link headers" {
+    provide { std.sys.Host } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let cmd = api_command(.Repositories { page: 1 })
+        assert cmd.args[0] == "--disable"
+        assert cmd.args.contains("=https") && !cmd.args.contains("--location")
+        assert cmd.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+        let url = cmd.args.pop() ?? fail DiscoveryError.Transfer
+        assert url == "https://api.github.com/user/repos?affiliation=owner&visibility=all&per_page=100&page=1"
+        // Override only the protocol and endpoint for this local fixture.
+        std.sys.arg(mut cmd, "--proto")
+        std.sys.arg(mut cmd, "=http")
+        std.sys.arg(mut cmd, page_url(std.sys.Net.local_port(listener)?, 1))
+        let child = start_request(cmd, "fixture-only")?
+        try {
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            receive_request(peer, 1)?
+            let headers = "Link: ${fixture_link(2, "next")}\r\nLink: ${fixture_link(2, "last")}"
+            std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\n$headers\r\nContent-Length: 2\r\n\r\n[]")?
+        } catch {
+            error => {
+                std.sys.IoChild.abort(move child)
+                fail error
+            },
+        }
+        let response = finish_request(move child)?
+        assert response.body == "[]"
+        assert response.links == [fixture_link(2, "next"), fixture_link(2, "last")]
+    }
+}
+
+fn response_error(status: u8, output: str) -> Option<DiscoveryError> {
+    (try api_response(.Code { code: status }, output)).err()
+}
+
+test "curl adapter fails closed on redirects, access errors, transfer failures and malformed headers" {
+    assert response_error(0, "private\nCHROMIE:302\n{}") == .Some(.Http)
+    assert response_error(0, "private\nCHROMIE:401\n{}") == .Some(.Auth)
+    assert response_error(0, "private\nCHROMIE:403\n{}") == .Some(.Forbidden)
+    assert response_error(0, "private\nCHROMIE:429\n{}") == .Some(.RateLimit)
+    assert response_error(0, "private\nCHROMIE:500\n{}") == .Some(.Http)
+    assert response_error(0, "private\nCHROMIE:200\n") == .Some(.Response)
+    assert response_error(28, "") == .Some(.Timeout)
+    assert response_error(63, "") == .Some(.Limit)
+    assert response_error(60, "[]\nCHROMIE:200\n{}") == .Some(.Transfer)
+    assert response_error(0, "[]\nCHROMIE:200\n${std.text.repeat(" ", 65536)}") == .Some(.Limit)
+}
+
+test "response reader rejects malformed bytes and handles split writes" {
+    provide { std.sys.Host } {
+        let bad = fixture("/bin/sh", ["-c", r#"cat >/dev/null; printf '\377\nCHROMIE:200\n{}'"#])
+        let invalid = start_request(bad, "fixture-only")?
+        assert (try finish_request(move invalid)).err() == .Some(DiscoveryError.Response)
+        let good = fixture("/bin/sh", ["-c", r#"cat >/dev/null; printf '%131072s' '[]'; printf '\nCHROMIE:200\n{}'"#])
+        let child = start_request(good, "fixture-only")?
+        assert finish_request(move child)?.body.len() == 131072
+    }
+}

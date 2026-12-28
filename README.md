@@ -7,9 +7,10 @@ mapped private Tangled repositories. Development machines can keep pushing
 to GitHub as usual.
 
 **Chromie can back up, replicate and restore local Git repositories.** It also
-validates configuration and plans backups from offline fixtures. Running
-without arguments checks Git's version. GitHub discovery, Tangled replication
-and scheduling are still planned. Keep an independent backup while testing.
+validates configuration and plans backups from offline fixtures or the
+GitHub API. Running without arguments checks Git's version. Live discovery
+is unverified. GitHub fetch, Tangled replication and scheduling are still
+planned. Keep an independent backup while testing.
 
 ## Try a local recovery drill
 
@@ -97,6 +98,16 @@ Use [the version 1 schema](DESIGN.md#version-1-configuration) and
 this checkout. The inventory is a synthetic export of a discovery
 result. A plan cannot verify source availability or destination privacy.
 
+## GitHub discovery preview
+
+`plan-github CONFIG TOKEN_FILE` contacts GitHub. Reserve it for an authorized
+read-only check. It uses the same plan format and exit codes as `plan`.
+Keep both files outside the checkout in a trusted directory. Use a regular
+mode 0600 file containing only a fine-grained token with read-only metadata
+access, optionally followed by one newline. Never pass the token itself.
+Compare the result to an independent inventory before trusting coverage.
+Repositories hidden from the token can be absent even on success.
+
 ## Development
 
 Install Git at `/usr/bin/git`, Clang 16 or newer and the Blood version pinned in
@@ -136,8 +147,11 @@ directory flush while other operations use the real filesystem.
 
 The [HTTP tests](http_tests.blood) need permission to bind IPv4 loopback
 and a system curl at `/usr/bin/curl` (tested with 8.24.0). Blood serves
-synthetic responses on ephemeral ports. Only the tests invoke curl.
-Run them with `BLOOD_NO_VERDICT_CACHE=1 blood test http_tests.blood`.
+synthetic responses on ephemeral ports. The GitHub adapter also uses curl.
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test github_tests.blood` to exercise
+the adapter locally. The `GitHub` service in [github.blood](github.blood)
+lets tests substitute a scripted sequence of pages or interrupt a request
+without access to credentials or a live provider.
 
 ## Reading the probe
 

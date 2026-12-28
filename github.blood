@@ -1,0 +1,82 @@
+namespace chromie
+
+@derive(Eq, Copy)
+enum DiscoveryError { Credential, Transfer, Timeout, Limit, Auth, Forbidden, RateLimit, Http, Response, Identity, Pagination }
+
+@derive(Eq, Copy)
+enum Endpoint { Account, Repositories { page: u64 } }
+
+struct ApiResponse { body: str, links: std.Vec<str> }
+
+service GitHub {
+    fn request(endpoint: Endpoint) -> ApiResponse fails { DiscoveryError };
+}
+
+fn linked_page(target: str) -> u64 fails { DiscoveryError } {
+    let query = target.strip_prefix("<https://api.github.com/user/repos?") ?? fail .Pagination
+    let fields = query.split("&")
+    if fields.len() != 4 || !fields.contains("affiliation=owner")
+        || !fields.contains("visibility=all") || !fields.contains("per_page=100") { fail .Pagination }
+    for field in fields {
+        if field.starts_with("page=") {
+            let value = field.strip_prefix("page=") ?? fail .Pagination
+            let number = std.num.parse_u64(value) ?? fail .Pagination
+            if number == 0 || "$number" != value { fail .Pagination }
+            return number
+        }
+    }
+    fail .Pagination
+}
+
+// Only extract page numbers. A response never supplies a request URL.
+fn next_page(links: [str], page: u64, mut last: Option<u64>) -> bool fails { DiscoveryError } {
+    let seen = std.Set.new<str>()
+    for header in links {
+        for link in header.split(",") {
+            let parts = std.text.split_once(link.trim(), ">;") ?? fail .Pagination
+            let number = linked_page(parts.before)?
+            let rel = parts.after.trim()
+            if !seen.insert(rel.clone()) { fail .Pagination }
+            match rel {
+                "rel=\"prev\"" => if number != page - 1 { fail .Pagination },
+                "rel=\"first\"" => if number != 1 { fail .Pagination },
+                "rel=\"next\"" => if number != page + 1 { fail .Pagination },
+                "rel=\"last\"" => {
+                    if (last ?? number) != number || number < page { fail .Pagination }
+                    last = .Some(number)
+                },
+                _ => fail .Pagination,
+            }
+        }
+    }
+    let more = seen.contains("rel=\"next\"")
+    if last is .Some(number) {
+        if more != (number > page) { fail .Pagination }
+    }
+    if more && page >= 100 { fail .Limit }
+    more
+}
+
+fn discover(config: Config) -> Plan needs { GitHub } fails { DiscoveryError } {
+    let account = GitHub.request(.Account)?
+    let owner = std.json.decode<RepositoryOwner>(account.body) ?? fail .Response
+    if owner.login != config.owner { fail .Identity }
+    let inventory = Inventory { owner: owner.login, complete: false, page_count: 0, pages: [] }
+    let last: Option<u64> = .None
+    loop {
+        let page = inventory.page_count + 1
+        let response = GitHub.request(.Repositories { page })?
+        let repositories = std.json.decode<std.Vec<RepositoryRecord>>(response.body) ?? fail .Response
+        if repositories.len() > 100 || (page > 1 && repositories.is_empty()) { fail .Response }
+        for record in repositories {
+            let .Some(user) = record.owner else { fail .Identity }
+            if user.login != config.owner { fail .Identity }
+        }
+        let next = next_page(response.links, page, mut last)?
+        inventory.pages.push(InventoryPage { page, repositories })
+        inventory.page_count = page
+        if !next { break }
+    }
+    inventory.complete = true
+    plan_inventory(config, inventory) ?? fail .Response
+}
