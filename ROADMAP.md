@@ -27,10 +27,15 @@ Use synthetic data and disposable local repositories for development.
   as `chromie` using the command-scoped helper and direct knot DID URL.
   The operator independently confirmed the private setting in Tangled's
   web interface. The check neither downloaded Git objects nor pushed refs.
-- **Next.** Run the five-minute `--repeat` check on the homelab. An accelerated
-  loopback drill passed with a fresh bare repository per read and stopped
-  when the synthetic helper lost access. Automated identity and visibility
-  checks and OAuth renewal remain open. Keep remote writes disabled.
+- **Repeated reads verified.** The operator reported that `--repeat` passed
+  on the homelab. Both anonymous probes failed and both authenticated reads
+  succeeded in fresh bare repositories five minutes apart. This exceeds
+  the Git token lifetime requested by CLI 0.1.0. The same OAuth session
+  may have remained valid throughout. An accelerated loopback drill stopped
+  when the synthetic helper lost access.
+- **Next.** Verify the mapped repository's identity and explicit private
+  visibility automatically. Test OAuth renewal separately. Keep writes to
+  Tangled disabled.
   See [provider validation](#5-provider-validation-under-separate-authorization).
 
 ## 0. Git probe — complete
@@ -145,8 +150,7 @@ access. Private capture also needs Contents read access.
   Measure full-fetch time and peak space before choosing a space reserve.
 - Verify the intended owner, repository DID, knot, explicit private
   visibility and compatible object format independently of Git read access.
-  Repeat the direct read in a fresh process after the helper token lifetime.
-  Separately test OAuth expiry, restart, renewal and revocation without
+- Test OAuth expiry, restart, renewal and revocation without
   prompting or leaking credentials.
 - Keep writes disabled until privacy checks work and a specific remote push
   is authorized. Then verify atomic publication and restoration from the
