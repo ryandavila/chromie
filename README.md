@@ -278,13 +278,42 @@ synthetic data in this checkout. A plan cannot verify destination privacy.
 `plan-github CONFIG TOKEN_FILE` contacts GitHub. Reserve it for an authorized
 read-only check. It uses the same plan format and exit codes as `plan`.
 Keep both files outside the checkout in a trusted directory. Use a regular
-mode 0600 file containing only a fine-grained token with read-only metadata
-access, optionally followed by one newline. Never pass the token itself.
+mode 0600 file containing only a fine-grained token, optionally followed by
+one newline. Never pass the token itself. Planning alone needs Metadata
+read access. The same token file works for both commands when it also has
+Contents read access.
 For a version 1 discovery check, set `include`, `exclude` and `mappings` to
 empty arrays. Every visible owned repository then appears as `unmapped`.
 Exit 2 is expected for a nonempty inventory. No repository content is fetched.
 Compare the result to an independent inventory before trusting coverage.
 Repositories hidden from the token can be absent even on success.
+
+## Manual GitHub backup preview
+
+`chromie backup-github CONFIG ID TOKEN_FILE` contacts GitHub
+and writes one local backup. Reserve it for an authorized read-only provider
+check. Use the decimal repository ID from a version 2 plan. Chromie repeats
+discovery and accepts only `local_only` or `local_and_tangled` for that ID.
+Neither action contacts Tangled.
+
+- Use an existing, private (0700), canonical absolute `storage_root` on the
+  intended filesystem. Keep configuration, credentials and storage outside
+  the checkout. Allow space for a full temporary fetch on every run.
+- Use one [fine-grained GitHub token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+  for the configured owner. Grant only read access to Metadata and Contents.
+  Choose **All repositories** for automatic coverage of current and future
+  personal repositories, or select individual repositories to limit access.
+  Chromie's exclusions and Tangled mappings do not restrict the token itself.
+  Chromie cannot verify its scope or renew it. Rotate it before expiry.
+- Use a dedicated Linux account and disable core dumps. The short-lived Git process
+  environment contains a reversible credential. See [transport](DESIGN.md#credentials-and-transport).
+- This preview captures branches and tags from SHA-1 repositories. It
+  excludes LFS payloads and submodule contents. It does not enroll a job.
+  A rename, inconsistent response or changed refs during fetch stops capture.
+
+The output and exit codes match `backup-local`. Inspect the flags on exit 2.
+Use `chromie verify-local STORAGE_ROOT/ID` and
+`chromie restore-local STORAGE_ROOT/ID NUMBER TARGET` for offline recovery.
 
 ## Development
 
@@ -348,6 +377,8 @@ Run `BLOOD_NO_VERDICT_CACHE=1 blood test github_tests.blood` to exercise
 the adapter locally. The `GitHub` service in [github.blood](github.blood)
 lets tests substitute a scripted sequence of pages or interrupt a request
 without access to credentials or a live provider.
+The [fetch tests](github_fetch_tests.blood) exercise native Git against
+disposable repositories and check synthetic authentication on loopback.
 
 ## Reading the probe
 

@@ -1,10 +1,13 @@
 namespace chromie
 
 @derive(Eq, Copy)
-enum DiscoveryError { Credential, Transfer, Timeout, Limit, Auth, Forbidden, RateLimit, Http, Response, Identity, Pagination }
+enum DiscoveryError {
+    Credential, Transfer, Timeout, Limit, Auth, Forbidden,
+    RateLimit, Http, Response, Identity, Pagination, NotSelected,
+}
 
-@derive(Eq, Copy)
-enum Endpoint { Account, Repositories { page: u64 } }
+@derive(Eq)
+enum Endpoint { Account, Repositories { page: u64 }, Repository { name: str } }
 
 struct ApiResponse { body: str, links: std.Vec<str> }
 
@@ -57,7 +60,7 @@ fn next_page(links: [str], page: u64, mut last: Option<u64>) -> bool fails { Dis
     more
 }
 
-fn discover(config: Config) -> Plan needs { GitHub } fails { DiscoveryError } {
+fn github_inventory(config: Config) -> Inventory needs { GitHub } fails { DiscoveryError } {
     let account = GitHub.request(.Account)?
     let owner = std.json.decode<RepositoryOwner>(account.body) ?? fail .Response
     if owner.login != config.owner { fail .Identity }
@@ -78,5 +81,10 @@ fn discover(config: Config) -> Plan needs { GitHub } fails { DiscoveryError } {
         if !next { break }
     }
     inventory.complete = true
+    inventory
+}
+
+fn discover(config: Config) -> Plan needs { GitHub } fails { DiscoveryError } {
+    let inventory = github_inventory(config)?
     plan_inventory(config, inventory) ?? fail .Response
 }

@@ -1,0 +1,129 @@
+namespace chromie
+
+// The planner is the only authority for selection. A CLI ID cannot override it.
+fn selected_github(config: Config, id: u64) -> RepositoryRecord needs { GitHub } fails { DiscoveryError } {
+    let inventory = github_inventory(config)?
+    let records = inventory_records(config.owner, inventory) ?? fail .Response
+    let plan = plan_records(config, records) ?? fail .Response
+    for decision in plan.repositories {
+        if decision.id != "$id" { continue }
+        if !(decision.action is .LocalOnly | .LocalAndTangled) { fail .NotSelected }
+        return records.get(id) ?? fail .Response
+    }
+    fail .NotSelected
+}
+
+@derive(std.Json, Eq)
+struct GitHubProject {
+    id: u64,
+    full_name: str,
+    owner: RepositoryOwner,
+    @std.Json(rename: "private")
+    is_private: bool,
+    default_branch: str,
+}
+
+// Never use clone URLs from responses.
+fn github_project(record: RepositoryRecord) -> GitHubProject needs { GitHub } fails { BackupError } {
+    let owner = record.owner ?? fail .Source
+    if !valid_owner(owner.login) || !valid_name(owner.login, record.full_name) { fail .Source }
+    let reply = GitHub.request(.Repository { name: record.full_name.clone() }) ?? fail .Source
+    let project = std.json.decode<GitHubProject>(reply.body) ?? fail .Source
+    if project.id != record.id || project.full_name != record.full_name
+        || project.owner != owner || project.is_private != record.is_private { fail .Source }
+    project
+}
+
+@derive(Copy, Eq)
+enum GitRead { List, Fetch }
+
+service GitHubTransport {
+    fn read(stage: str, name: str, operation: GitRead) -> str fails { BackupError };
+}
+
+fn git_read_args(operation: GitRead, url: str) -> std.Vec<str> {
+    match operation {
+        .List => ["ls-remote", "--refs", "--heads", "--tags", "--", url.clone()],
+        .Fetch => [
+            "fetch", "--quiet", "--atomic", "--no-tags", "--no-write-fetch-head",
+            "--no-auto-maintenance", "--no-recurse-submodules", "--", url.clone(),
+            "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*",
+        ],
+    }
+}
+
+// Only a fresh, empty-template staging repository ever runs credentialed Git.
+// The header travels in Git's private environment, never in argv or on disk.
+fn github_git_command(stage: str, name: str, operation: GitRead, token: str) -> std.sys.Command
+    fails { BackupError } {
+    let pair = name.split_once("/") ?? fail .Source
+    if !valid_owner(pair.before) || !valid_name(pair.before, name) { fail .Source }
+    let url = "https://github.com/$name.git"
+    let auth = std.enc.base64_str("x-access-token:$token", .Standard)
+    let cmd = backup_command(stage, [])
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_DIR=.", "GIT_TERMINAL_PROMPT=0",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ALLOW_PROTOCOL=https",
+        "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "CHROMIE_AUTH=Authorization: Basic $auth",
+    ])
+    for setting in ["http.followRedirects=false", "http.sslVerify=true", "http.proxy=", "http.extraHeader="] {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, setting)
+    }
+    std.sys.arg(mut cmd, "--config-env=http.$url.extraHeader=CHROMIE_AUTH")
+    for arg in git_read_args(operation, url) { std.sys.arg(mut cmd, arg) }
+    cmd
+}
+
+layer GitHubHttps(token: str): GitHubTransport needs { std.sys.Process } {
+    fn read(stage: str, name: str, operation: GitRead) -> str fails { BackupError } {
+        let cmd = github_git_command(stage, name, operation, token)?
+        run_text(cmd, 8_388_608) ?? fail .Capture
+    }
+}
+
+fn advertised_refs(stage: str, name: str) -> std.Map<str, str>
+    needs { GitHubTransport } fails { BackupError } {
+    let listing = GitHubTransport.read(stage, name, .List)?
+    parse_refs(listing, "refs/", "\t")?
+}
+
+fn fetch_github(stage: str, record: RepositoryRecord)
+    needs { GitHub, GitHubTransport, std.sys.Fs, std.sys.Process } fails { BackupError } {
+    let project = github_project(record)?
+    let name = project.full_name
+    let head = "refs/heads/${project.default_branch}"
+    init_bare(stage, "sha1")?
+    let _ = git_text(stage, ["check-ref-format", head.clone()]) ?? fail .Source
+    let before = advertised_refs(stage, name)?
+    if !before.is_empty() && !before.contains("heads/${project.default_branch}") { fail .Source }
+    let _ = GitHubTransport.read(stage, name, .Fetch)?
+    if repo_format(stage, true)? != "sha1" || read_refs(stage, "refs/")? != before
+        || advertised_refs(stage, name)? != before || github_project(record)? != project { fail .Capture }
+    let _ = git_text(stage, ["symbolic-ref", "HEAD", head])?
+    verify_objects(stage)?
+}
+
+fn discard_stage(stage: str) needs { std.sys.Fs } fails { BackupError } {
+    std.sys.Fs.remove_tree(stage) ?? fail .Storage
+}
+
+// The caller holds the private root lock and selected this record through
+// authenticated discovery. Only the local capture path can promote refs.
+fn backup_github(root: str, record: RepositoryRecord) -> Snapshot
+    needs { GitHub, GitHubTransport, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BackupError } {
+    if record.id == 0 { fail .Source }
+    let store = "$root/${record.id}"
+    let binding = "github:${record.id}:${record.full_name}"
+    checked_path(store)?
+    if std.sys.Fs.exists(store) ?? fail .Storage {
+        private_dir(store)?
+        if read_state_file("$store/source")? != binding { fail .InvalidStore }
+    }
+    check_space(root, 0)?
+    let stage = "$root/.fetch-${record.id}-${std.sys.Clock.wall().ns}"
+    std.sys.Fs.create_dir_mode(stage, 0o700) ?? fail .Storage
+    defer discard_stage(stage)?
+    fetch_github(stage, record)?
+    capture_store(store, CaptureSource { path: stage.clone(), binding, format: "sha1" })?
+}

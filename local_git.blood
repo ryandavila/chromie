@@ -62,11 +62,16 @@ fn read_refs(dir: str, prefix: str) -> std.Map<str, str> needs { std.sys.Process
     let output = git_text(dir, [
         "for-each-ref", "--format=%(objectname) %(refname)", "${prefix}heads/", "${prefix}tags/",
     ])?
+    parse_refs(output, prefix, " ")?
+}
+
+fn parse_refs(output: str, prefix: str, separator: str) -> std.Map<str, str> fails { BackupError } {
     let refs = std.Map.new<str, str>()
     for line in output.lines() {
-        let pair = line.split_once(" ") ?? fail .Integrity
+        let pair = line.split_once(separator) ?? fail .Integrity
         let name = pair.after.strip_prefix(prefix) ?? fail .Integrity
-        if !valid_oid(pair.before) || !(name.starts_with("heads/") || name.starts_with("tags/")) {
+        if !valid_oid(pair.before) || refs.contains(name)
+            || !(name.starts_with("heads/") || name.starts_with("tags/")) {
             fail .Integrity
         }
         refs.insert(name, pair.before.clone())

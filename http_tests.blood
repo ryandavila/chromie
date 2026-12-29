@@ -19,14 +19,18 @@ fn page_command(port: u16, page: u64) -> std.sys.Command {
 }
 
 fn receive_request(peer: std.os.Fd, page: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    expect_request(peer, "/user/repos?page=$page", "Bearer fixture-only")?
+}
+
+fn expect_request(peer: std.os.Fd, path: str, auth: str) needs { std.sys.Net } fails { std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
     while bytes.len() < 4096 {
         let n = std.sys.Net.recv_upto(peer, mut bytes, 4096 - bytes.len())?
         if n == 0 { break }
         let request = bytes.to_str() ?? ""
         if request.ends_with("\r\n\r\n") {
-            if request.starts_with("GET /user/repos?page=$page HTTP/1.1\r\n")
-                && request.contains("\r\nAuthorization: Bearer fixture-only\r\n") { return }
+            if request.starts_with("GET $path HTTP/1.1\r\n")
+                && request.contains("\r\nAuthorization: $auth\r\n") { return }
             break
         }
     }

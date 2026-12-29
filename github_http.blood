@@ -20,6 +20,7 @@ fn api_command(endpoint: Endpoint) -> std.sys.Command {
     let route = match endpoint {
         .Account => "/user",
         .Repositories { page } => "/user/repos?affiliation=owner&visibility=all&per_page=100&page=$page",
+        .Repository { name } => "/repos/$name",
     }
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
@@ -119,5 +120,6 @@ fn discovery_message(error: DiscoveryError) -> str {
         .Response => "invalid GitHub response",
         .Identity => "GitHub owner mismatch",
         .Pagination => "invalid GitHub pagination",
+        .NotSelected => "repository is absent or not selected for backup",
     }
 }

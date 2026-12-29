@@ -112,6 +112,14 @@ fn backup_local(source: str, store: str) -> Snapshot
     if !separate_paths(source, store) { fail .UnsafePath }
     let format = repo_format(source, false) ?? fail .Source
     verify_objects(source)?
+    capture_store(store, CaptureSource { path: source.clone(), binding: source.clone(), format })?
+}
+
+// A temporary source can change paths between runs. Bind its stable identity instead.
+struct CaptureSource { path: str, binding: str, format: str }
+
+fn capture_store(store: str, source: CaptureSource) -> Snapshot
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { BackupError } {
     if !(std.sys.Fs.exists(store) ?? fail .Storage) {
         std.sys.Fs.create_dir_mode(store, 0o700) ?? fail .Storage
     } else if !(std.sys.Fs.exists("$store/run.lock") ?? fail .Storage) {
@@ -120,8 +128,8 @@ fn backup_local(source: str, store: str) -> Snapshot
     }
     let lock = store_lock(store, .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
-    prepare_store(store, source, format)?
-    let result = capture_snapshot("$store/repo.git", source, format)?
+    prepare_store(store, source.binding, source.format)?
+    let result = capture_snapshot("$store/repo.git", source.path, source.format)?
     let _ = record_capture(store, result.number)?
     result
 }

@@ -84,7 +84,7 @@ fn input_failure(error: InputError) -> u8 needs { std.sys.Stdio } {
 }
 
 fn offline(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let usage = "usage: chromie [scan-local SOURCES [ROOT] | plan-local ROOT | run-local ROOT [--dry-run | --log-alerts] | backup-local SOURCE STORE | status-local STORE [MIN_FREE_BYTES] | verify-local STORE [REPLICA] | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET | check-config CONFIG | plan CONFIG INVENTORY | plan-github CONFIG TOKEN_FILE]"
+    let usage = "usage: chromie [scan-local SOURCES [ROOT] | plan-local ROOT | run-local ROOT [--dry-run | --log-alerts] | backup-local SOURCE STORE | status-local STORE [MIN_FREE_BYTES] | verify-local STORE [REPLICA] | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET | check-config CONFIG | plan CONFIG INVENTORY | plan-github CONFIG TOKEN_FILE | backup-github CONFIG ID TOKEN_FILE]"
     if args.len == 1 && args[0] == "--help" { return print_line(usage) }
     let planning = args.len == 3 && args[0] == "plan"
     if !planning && (args.len != 2 || args[0] != "check-config") { return fatal(usage) }
@@ -110,11 +110,42 @@ fn print_plan(plan: Plan) -> u8 needs { std.sys.Stdio } {
     if plan.review { 2 } else { 0 }
 }
 
+fn run_github_backup(args: [str]) -> u8
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let number = args[2]
+    let id = std.num.parse_u64(number) ?? return fatal("invalid repository ID")
+    if id == 0 || "$id" != number { return fatal("invalid repository ID") }
+    let LockedConfig { fd, config } = try { locked_config(args[1])? } catch {
+        error => return input_failure(error),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if config.version != 2 { return fatal("GitHub backup requires configuration version 2") }
+    let lock = try { batch_lock(config.storage_root)? } catch {
+        error => return backup_failure(error),
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let token = try { read_token(args[3])? } catch {
+        error => return fatal(discovery_message(error)),
+    }
+    provide { GitHubCurl(token), GitHubHttps(token) } {
+        let record = try { selected_github(config, id)? } catch {
+            error => return fatal(discovery_message(error)),
+        }
+        let result = try { backup_github(config.storage_root, record)? } catch {
+            error => return backup_failure(error),
+        }
+        print_backup(result)
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let args = std.os.args()
     if args.is_empty() { return probe(git_version_command()) }
     if args[0] == "scan-local" && (args.len() == 2 || args.len() == 3) { return run_scan(args) }
     if args[0] == "plan-local" && args.len() == 2 { return run_local_plan(args[1]) }
+    if args.len() == 4 && args[0] == "backup-github" {
+        return run_github_backup(args)
+    }
     if args[0] == "run-local" && (args.len() == 2 || args.len() == 3) {
         let mode: BatchMode = if args.len() == 2 { .Capture } else {
             match args[2] {
@@ -214,6 +245,10 @@ fn run_backup(source: str, store: str) -> u8
     let result = try { backup_local(source, store)? } catch {
         error => return backup_failure(error),
     }
+    print_backup(result)
+}
+
+fn print_backup(result: Snapshot) -> u8 needs { std.sys.Stdio } {
     let line = "{\"snapshot\":${result.number},\"frozen\":${result.frozen},\"missing\":${result.missing}}"
     if print_line(line) != 0 { return 3 }
     if result.frozen || result.missing { 2 } else { 0 }

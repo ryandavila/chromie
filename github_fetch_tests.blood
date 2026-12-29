@@ -1,0 +1,253 @@
+namespace chromie
+
+// Retain native Git for the transfer. Only the origin and protocol change.
+layer LocalOrigin(path: str): GitHubTransport needs { std.sys.Process } {
+    fn read(stage: str, name: str, operation: GitRead) -> str fails { BackupError } {
+        if name != "fixture/new" { fail .Source }
+        git_text(stage, git_read_args(operation, path))?
+    }
+}
+
+layer ProjectApi(change: bool): GitHub {
+    let checked: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    fn request(endpoint: Endpoint) -> ApiResponse fails { DiscoveryError } {
+        match endpoint {
+            .Repository { name } => {
+                if name != "fixture/new" { fail .Identity }
+                let id: u64 = if change && checked.get() { 3 } else { 2 }
+                checked.set(true)
+                let body = r#"{"id":ID,"full_name":"fixture/new","private":false,"default_branch":"main","owner":{"login":"fixture"},"clone_url":"https://example.invalid/ignored"}"#
+                ApiResponse { body: body.replace("ID", "$id"), links: [] }
+            },
+            _ => fail .Response,
+        }
+    }
+}
+
+fn selected_fixture() -> RepositoryRecord fails { ConfigError, DiscoveryError } {
+    provide { Pages } { selected_github(decode_config(selective_config())?, 2)? }
+}
+
+test "GitHub capture requires an eligible ID from complete discovery" {
+    let config = decode_config(selective_config())?
+    provide { Pages } {
+        assert selected_github(config, 2)?.full_name == "fixture/new"
+        assert selected_github(config, 9007199254740993)?.is_private
+        assert (try selected_github(config, 9)).err() == .Some(DiscoveryError.NotSelected)
+        config.exclude = ["fixture/New"]
+        assert (try selected_github(config, 2)).err() == .Some(DiscoveryError.NotSelected)
+        config.include = .Some([])
+        assert (try selected_github(config, 9007199254740993)).err() == .Some(DiscoveryError.NotSelected)
+    }
+    provide { Pages, InterruptedPages } {
+        assert (try selected_github(config, 2)).err() == .Some(DiscoveryError.RateLimit)
+    }
+}
+
+test "GitHub capture rejects account and visibility mismatches before creating a store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let record = selected_fixture()?
+        provide { ProjectApi(false), LocalOrigin("$root/absent") } {
+            record.is_private = true
+            assert (try backup_github(root, record)).err() == .Some(BackupError.Source)
+            record.is_private = false
+            record.owner = .Some(RepositoryOwner { login: "other" })
+            record.full_name = "other/new"
+            assert (try backup_github(root, record)).err() == .Some(BackupError.Source)
+        }
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "GitHub capture preserves tags, branches and historical recovery across divergence" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let record = selected_fixture()?
+        let store = "$root/2"
+        let expected = ref_map(root, "source")?
+        provide { ProjectApi(false), LocalOrigin("$root/source") } {
+            let initial = backup_github(root, record)?
+            assert initial.number == 1 && initial.observed.len() == 4
+            assert read_state_file("$store/source")? == "github:2:fixture/new"
+            assert backup_github(root, record)? == initial
+            let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "second"])?
+            let advanced = backup_github(root, record)?
+            assert advanced.number == 2 && !advanced.frozen
+            let _ = local_git(root, "source", ["update-ref", "refs/heads/main", "HEAD^"])?
+            let frozen = backup_github(root, record)?
+            assert frozen.number == 3 && frozen.frozen && frozen.accepted == advanced.accepted
+        }
+        std.sys.Fs.rename("$root/source", "$root/offline")?
+        let verified = verify_local(store, .None)?
+        assert verified.snapshots == 3 && !verified.incoming
+        restore_local(store, 1, "$root/restored")?
+        assert ref_map(root, "restored")? == expected
+        assert local_git(root, "restored", ["show", "HEAD:sample.txt"])? == "original\n"
+        for entry in std.sys.Fs.list(root)? { assert !entry.name.starts_with(".fetch-") }
+    }
+}
+
+layer InterruptedGit: GitHubTransport needs { GitHubTransport } {
+    fn read(stage: str, name: str, operation: GitRead) -> str fails { BackupError } {
+        let output = GitHubTransport.read(stage, name, operation)?
+        if operation == .Fetch { fail .Capture }
+        output
+    }
+}
+
+layer ChangingRefs: GitHubTransport needs { GitHubTransport } {
+    let listed: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    fn read(stage: str, name: str, operation: GitRead) -> str fails { BackupError } {
+        let output = GitHubTransport.read(stage, name, operation)?
+        if operation == .List {
+            if listed.get() { return "" }
+            listed.set(true)
+        }
+        output
+    }
+}
+
+test "GitHub capture handles an empty repository and its first commit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = local_git(root, ".", ["init", "-b", "main", "source"])?
+        let record = selected_fixture()?
+        provide { ProjectApi(false), LocalOrigin("$root/source") } {
+            let empty = backup_github(root, record)?
+            assert empty.number == 1 && empty.observed.is_empty()
+            let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "initial"])?
+            assert backup_github(root, record)?.number == 2
+        }
+        assert verify_local("$root/2", .None)?.snapshots == 2
+    }
+}
+
+test "failed GitHub transfer and changed ID after fetch preserve the last verified store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        let record = selected_fixture()?
+        provide { LocalOrigin("$root/source") } {
+            provide { ProjectApi(false) } { let _ = backup_github(root, record)? }
+            let before = ref_map(root, "2/repo.git")?
+            let checkpoint = read_state_file("$root/2/last-verified.json")?
+            let _ = local_git(root, "source", ["commit", "--allow-empty", "-m", "second"])?
+            provide { ProjectApi(false), InterruptedGit } {
+                assert (try backup_github(root, record)).err() == .Some(BackupError.Capture)
+            }
+            provide { ProjectApi(true) } {
+                assert (try backup_github(root, record)).err() == .Some(BackupError.Source)
+            }
+            provide { ProjectApi(false), ChangingRefs } {
+                assert (try backup_github(root, record)).err() == .Some(BackupError.Capture)
+            }
+            assert ref_map(root, "2/repo.git")? == before
+            assert read_state_file("$root/2/last-verified.json")? == checkpoint
+            for entry in std.sys.Fs.list(root)? { assert !entry.name.starts_with(".fetch-") }
+            provide { ProjectApi(false) } {
+                assert backup_github(root, record)?.number == 2
+                let renamed = record.clone()
+                renamed.full_name = "fixture/changed"
+                assert (try backup_github(root, renamed)).err() == .Some(BackupError.InvalidStore)
+            }
+        }
+    }
+}
+
+test "GitHub Git commands fix the origin, contain no credential arguments and reject unsafe names" {
+    let token = "fixture-canary"
+    let encoded = std.enc.base64_str("x-access-token:$token", .Standard)
+    for op in [GitRead.List, GitRead.Fetch] {
+        let cmd = github_git_command("/private/stage", "fixture/demo", op, token)?
+        assert cmd.program == "/usr/bin/git" && cmd.timeout_ns == 120_000_000_000
+        assert cmd.args.contains("https://github.com/fixture/demo.git")
+        assert cmd.args.contains("--config-env=http.https://github.com/fixture/demo.git.extraHeader=CHROMIE_AUTH")
+        assert cmd.args.contains("http.followRedirects=false") && cmd.args.contains("credential.helper=")
+        assert cmd.args.contains("http.sslVerify=true") && cmd.args.contains("core.hooksPath=/dev/null")
+        for arg in cmd.args { assert !arg.contains(token) && !arg.contains(encoded) && !arg.contains("Authorization:") }
+        let env = cmd.env ?? []
+        assert env.contains("GIT_ALLOW_PROTOCOL=https") && env.contains("GIT_TERMINAL_PROMPT=0")
+        assert env.contains("GIT_CONFIG_NOSYSTEM=1") && env.contains("GIT_CONFIG_GLOBAL=/dev/null")
+        assert env.contains("CHROMIE_AUTH=Authorization: Basic $encoded")
+        assert !cmd.args.contains("push") && !cmd.args.contains("--force") && !cmd.args.contains("--prune")
+    }
+    for name in ["fixture/x?y", "fixture/../other", "-option/repo", "user@host/name", "fixture/..", "fixture/x\n"] {
+        assert (try github_git_command("/private", name, .Fetch, token)).is_err()
+    }
+}
+
+@timeout(ms: 8000)
+test "native Git authenticates the upload-pack request and refuses redirects" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        init_bare(dir.path(), "sha1")?
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let origin = "http://127.0.0.1:$port"
+        let auth = std.enc.base64_str("x-access-token:fixture-only", .Standard)
+        for operation in [GitRead.List, GitRead.Fetch] {
+            let cmd = github_git_command(dir.path(), "fixture/new", operation, "fixture-only")?
+            let args = std.Vec.new<str>()
+            for arg in cmd.args { args.push(arg.replace("https://github.com/", "$origin/")) }
+            assert args.contains("$origin/fixture/new.git")
+            cmd.args = move args
+            let env = std.Vec.new<str>()
+            for entry in cmd.env ?? [] {
+                env.push(entry.replace("GIT_ALLOW_PROTOCOL=https", "GIT_ALLOW_PROTOCOL=http"))
+            }
+            cmd.env = .Some(move env)
+            std.sys.timeout(mut cmd, 3_000_000_000)
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+            })?
+            try {
+                std.sys.IoChild.close_stdin(mut child)
+                let peer = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                expect_request(peer, "/fixture/new.git/info/refs?service=git-upload-pack", "Basic $auth")?
+                std.sys.Net.send(peer, reply(302, "Location: $origin/blocked\r\nConnection: close\r\n", ""))?
+                // A client following the redirect would block on a second request.
+                let _ = std.sys.IoChild.wait_within(mut child, 1_500_000_000)?
+            } catch {
+                error => {
+                    std.sys.IoChild.abort(move child)
+                    fail error
+                },
+            }
+            let output = std.sys.IoChild.close(move child)?
+            assert !output.timed_out && output.status != (std.sys.Exit.Code { code: 0 })
+        }
+    }
+}
+
+test "GitHub capture rejects an invalid token file and lock contention before discovery" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let path = "$root/config"
+        let token = "$root/private"
+        let args = ["backup-github", path.clone(), "2", token.clone()]
+        std.sys.write_text(path, selective_config().replace("/srv/chromie", root))?
+        std.sys.write_text(token, "fixture-canary\nsecond-line")?
+        assert run_github_backup(args) == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == "chromie: invalid or inaccessible private token file\n"
+        let lock = batch_lock(root)?
+        defer std.sys.Fs.close_quiet(move lock)
+        assert run_github_backup(args) == 4
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains(root)
+    }
+}

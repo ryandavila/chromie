@@ -1,7 +1,7 @@
 # Chromie roadmap
 
 The primary workflow starts with existing repositories on the homelab.
-GitHub inventory is optional. Provider testing
+GitHub inventory and fetch are optional and parked. Provider testing
 requires separate authorization. Review [the design](DESIGN.md) first.
 Use synthetic data and disposable local repositories for development.
 
@@ -59,13 +59,13 @@ private repositories, forks, archives, identity changes and incomplete input.
 The CLI emits a deterministic redacted plan without touching backup storage.
 Two overlapping native invocations with the same config and 6,000 synthetic
 records produced one lock winner. This lock covers that configuration inode
-only. Use a stable storage lock before introducing backup writes.
+only. Manual GitHub backup also locks the storage root for the entire run.
 
 The [version 2 planner](examples/selective.json) selects local backup by
 default, including new repositories. An exact mapping opts a selected
 repository into Tangled replication. Exclusions skip both copies. Offline
-fixtures cover both config versions and scripted GitHub pages. Execution
-still requires the provider fetch and replication milestones.
+fixtures cover both config versions and scripted GitHub pages. Manual
+capture can now execute the local part of one version 2 decision.
 
 ## 3. Local backup and restore — complete for disposable local sources
 
@@ -105,13 +105,31 @@ at static fixtures over the private socket produced the exact redacted
 two-page plan, exit 2 for an unmapped ID and empty stderr. Production
 commands have no origin or trust override.
 
+[`backup-github`](github_fetch.blood) now supports one selected repository.
+[Offline tests](github_fetch_tests.blood) cover native Git authentication on
+loopback, redirect refusal, empty repositories, ref and identity changes,
+interruption, retry, divergence and recovery. A disposable native build
+using a loopback TLS origin and test CA fetched a synthetic repository,
+reused its snapshot on retry, preserved its checkpoint during an outage
+and restored the original refs, default branch and file offline.
+A separate loopback drill used Git's smart HTTP backend with synthetic
+Basic authentication. Anonymous and invalid credentials failed. The
+checkpoint and refs survived rejection, and a valid retry captured a new
+branch in snapshot 2 and restored all refs.
+
+Planning and capture now share one token file. Both loopback drills passed
+with the single-token CLI. Planning alone still works with Metadata read
+access. Private capture also needs Contents read access.
+
 - With separate approval, compare discovery against an independent list of
   expected IDs, including private repositories. Inspect only the redacted
-  plan. Repeat after rotating the metadata token. Verify revoked access
-  fails without a partial plan. Keep Git fetch and its contents credential
-  separate from this check.
-- Verify read-only GitHub fetch into isolated storage, including identity
-  checks and safe retry after interruption.
+  plan. Repeat after rotating the GitHub token. Verify revoked access
+  fails without a partial plan. Keep Git fetch separate from this check.
+- With separate approval, validate live GitHub smart HTTPS reads using a
+  dedicated synthetic repository and a read-only token. Restrict the
+  drill configuration to that repository.
+  Test access loss, retry and offline recovery before scheduling capture.
+  Measure full-fetch time and peak space before choosing a space reserve.
 - Verify direct repository-DID resolution, private visibility, object format,
   helper scope and bare Git access under the service account. Test expiry,
   restart, renewal and revocation without prompting or leaking credentials.

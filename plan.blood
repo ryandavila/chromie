@@ -113,6 +113,10 @@ fn build_plan(config: Config, text: str) -> Plan fails { InventoryError } {
 
 fn plan_inventory(config: Config, inventory: Inventory) -> Plan fails { InventoryError } {
     let records = inventory_records(config.owner, inventory)?
+    plan_records(config, records)?
+}
+
+fn plan_records(config: Config, records: std.Map<u64, RepositoryRecord>) -> Plan fails { InventoryError } {
     let expected = std.Map.new<u64, str>()
     let configured_ids = std.Map.new<str, u64>()
     let ids = records.keys()

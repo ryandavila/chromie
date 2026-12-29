@@ -160,15 +160,16 @@ selection or inherits a destination. An owner mismatch invalidates the input.
 | Outside allowlist, exact mapping | `not_included` | `not_included` |
 | Outside allowlist, no mapping | `unmapped` (review) | `not_included` |
 
-Selection expresses intent only. Provider fetch and publication are disabled.
-The local batch runner still requires manual enrollment.
+Planning makes no changes. Manual GitHub capture requires a selected version 2
+ID. The local batch runner still requires manual enrollment.
 
 ## Credentials and transport
 
-- **GitHub**. Use read-only metadata access for inventory and read-only
-  contents access for Git fetch, scoped to the intended repositories. Test
-  whether new private repositories are visible. A selected-repository token
-  can leave a discovery gap. Track expiry and rotate outside Chromie.
+- **GitHub**. One fine-grained token grants read-only Metadata and Contents
+  access for discovery and capture. Its repository scope applies to both.
+  Covering all personal repositories grants read access even to excluded
+  projects. Selecting repositories individually can leave a discovery gap.
+  Track expiry and rotate outside Chromie.
 - **Tangled**. The [CLI guide](https://tangled.org/docs/guides/cli/) and
   installed 0.1.0 help describe per-checkout HTTPS setup and a fresh token
   from the account's personal data server on each push. Bootstrap OAuth once
@@ -203,7 +204,7 @@ The local batch runner still requires manual enrollment.
 The [GitHub adapter](github_http.blood) uses system curl with default
 certificate and hostname verification, HTTPS only, no redirects, a fixed
 API origin and an isolated environment. The authorization header goes
-through stdin. Only validated page numbers influence subsequent requests.
+through stdin. Pagination links supply only validated page numbers.
 Check [the authenticated account](https://docs.github.com/en/rest/users/users#get-the-authenticated-user)
 first. Stop at 100 pages of 100 repositories. Bound each request to 15
 seconds in curl and 17 seconds in Blood. Reject invalid UTF-8, bodies over
@@ -214,13 +215,41 @@ local certificate checks and followed GitHub's live Link headers. Compare
 the resulting inventory against independently recorded IDs to check coverage.
 A Discord webhook needs a separate design for keeping its entire URL private.
 
+### Manual GitHub capture
+
+[`backup-github`](github_fetch.blood) locks the config and storage root,
+reads the token file once and supplies that token to curl and Git. Discovery
+checks the login and the planner checks the requested ID. Before and after Git transfer,
+`GET /repos/OWNER/NAME` must match the inventory ID, name, owner and visibility.
+The default branch must remain stable and exist for a nonempty ref set.
+These checks detect changes across requests but cannot guarantee an atomic
+view of GitHub.
+
+Construct the HTTPS Git URL from validated components. Ignore advertised
+clone URLs. Only a fresh private bare repository with an empty template runs
+credentialed Git. Use a URL-scoped Basic header supplied by
+[`--config-env`](https://git-scm.com/docs/git).
+This keeps the credential out of arguments and persistent Git config.
+Processes with permission to inspect Git's environment can recover it.
+Isolate the service UID and keep environment dumps and core files disabled.
+Disable redirects, proxies, helpers, prompts and inherited Git configuration.
+
+Compare native Git's branch and tag listings before and after the fetch
+with the staged refs. Check object integrity before handing the result to
+local capture. The store at `storage_root/ID` binds to `github:ID:OWNER/NAME`.
+A failed network step leaves it untouched. Each Git command has a 120-second
+limit. The initial space check only rejects zero available bytes. Check the
+mount and budget separately. Normal exits remove staging. After a hard kill,
+review any private `.fetch-*` directories with Chromie stopped. They are
+never reused as backups.
+
 ## Local implementation
 
 Each explicit source has its own private store. `source` records its
 canonical path, `run.lock` serializes backup and restore, and `repo.git`
 holds the bare object store. This assumes trusted directories and local
 Git configuration. Path equality cannot detect a different repository
-installed at the same location. Provider mode will also need stable IDs.
+installed at the same location.
 
 [Snapshot capture](snapshot.blood) stages the JSON manifest as a Git blob.
 One `update-ref --stdin` transaction creates its numbered ref under
@@ -461,9 +490,6 @@ resuming development. Never push a restoration automatically.
 
 ## Decisions for review
 
-- Should inventory cover every personal repository, including future private
-  ones, or only repositories granted individually? The former needs broader
-  metadata access. Fetch access can remain narrower.
 - Where should the independent copy live, and how much history can it retain?
   Start with no automated expiry and alert before storage runs low.
 - Should a rewrite freeze the whole repository or just the affected refs?
