@@ -35,14 +35,14 @@ it without the service account. Never give Chromie permission to expire it.
 
 ## Local discovery and selection
 
-The [scanner](scan.blood) looks one level below a trusted source directory.
+The [scanner](src/local/scan.blood) looks one level below a trusted source directory.
 It skips symlinks, rejects gitfiles and checks repository layout, object
 format and symbolic HEAD. It counts filenames Blood cannot represent as
 UTF-8. This inventory does not read a remote or run a full integrity scan.
 With a job list, compare canonical source paths exactly. A rename leaves
 the previous job unmatched and the new path unlisted.
 
-The [local planner](local_plan.blood) uses [version 2 jobs](examples/local-jobs.json)
+The [local planner](src/local/local_plan.blood) uses [version 2 jobs](examples/local-jobs.json)
 under the same directory lock as the [local runner](#local-batch-execution).
 The primary directory must be separate from stores and replicas. Each job
 is an immediate child or a separate explicit path. An exclusion must match
@@ -99,7 +99,7 @@ Use fixtures for offline work.
 
 ### Provider configuration
 
-The [decoder](config.blood) accepts the same fields for [version 1](examples/config.json)
+The [decoder](src/config.blood) accepts the same fields for [version 1](examples/config.json)
 and [version 2](examples/selective.json). Both planners use the same rules.
 Unknown or duplicate fields at either level are invalid. Only `include` may
 be omitted. Omission selects all visible owned repositories, an empty array
@@ -210,12 +210,12 @@ ID. The local batch runner still requires manual enrollment.
   URLs, config JSON, logs and crash reports. Treat the Discord URL as a secret.
 - **HTTP**. Blood's [maintainers](https://github.com/anomalyco/blood#readme)
   warn against production use of its current TLS and cryptography. The
-  [loopback tests](http_tests.blood) use Blood's standard TCP service for
+  [loopback tests](tests/github/http_tests.blood) use Blood's standard TCP service for
   the fixture and [system curl](https://curl.se/docs/manpage.html) for the
   client. This avoids adding Blood's separate HTTP package while evaluating
   the proposed transport. Native Git handles Git HTTPS.
 
-The [GitHub adapter](github_http.blood) uses system curl with default
+The [GitHub adapter](src/github/github_http.blood) uses system curl with default
 certificate and hostname verification, HTTPS only, no redirects, a fixed
 API origin and an isolated environment. The authorization header goes
 through stdin. Pagination links supply only validated page numbers.
@@ -231,7 +231,7 @@ A Discord webhook needs a separate design for keeping its entire URL private.
 
 ### Manual GitHub capture
 
-[`backup-github`](github_fetch.blood) locks the config and storage root,
+[`backup-github`](src/github/github_fetch.blood) locks the config and storage root,
 reads the token file once and supplies that token to curl and Git. Discovery
 checks the login and the planner checks the requested ID. Before and after Git transfer,
 `GET /repos/OWNER/NAME` must match the inventory ID, name, owner and visibility.
@@ -265,7 +265,7 @@ holds the bare object store. This assumes trusted directories and local
 Git configuration. Path equality cannot detect a different repository
 installed at the same location.
 
-[Snapshot capture](snapshot.blood) stages the JSON manifest as a Git blob.
+[Snapshot capture](src/backup/snapshot.blood) stages the JSON manifest as a Git blob.
 One `update-ref --stdin` transaction creates its numbered ref under
 `refs/chromie/snapshots/`, creates the matching `refs/history/<number>/`
 refs, advances safe tips and `refs/chromie/latest`, and drops only that
@@ -278,7 +278,7 @@ It stops on a mismatch. Failed attempts may leave isolated incoming refs
 that require inspection. After verification, `last-verified.json` records
 the snapshot number and check time. Failure to write it returns an error.
 Retrying can refresh it without changing Git history. The checkpoint is
-advisory. The numbered manifests and their refs drive [restoration](restore.blood).
+advisory. The numbered manifests and their refs drive [restoration](src/backup/restore.blood).
 
 Use trusted, self-contained repositories. The current implementation rejects
 shallow stores, alternates, linked worktrees and promisor pack markers.
@@ -307,7 +307,7 @@ to 8 MiB. Measure it separately from hourly capture.
 
 ### Local replication
 
-The [replication command](replica.blood) accepts a fresh absolute path
+The [replication command](src/backup/replica.blood) accepts a fresh absolute path
 outside the source and primary store. Use trusted private directories and
 give Chromie exclusive write access. It locks the primary and secondary
 in that order. The primary's `replica.json` binds the path and records the
@@ -329,7 +329,7 @@ be changed by the same account. Keep an independent copy of trusted manifests.
 
 ### Local batch execution
 
-The [local runner](batch.blood) takes a nonblocking lock on the Linux
+The [local runner](src/local/batch.blood) takes a nonblocking lock on the Linux
 root directory inode before reading the job list (up to 1 MiB). Keep
 the root mounted and stable. Replacing the list preserves the lock.
 The runner validates the full list before processing any jobs. For each
@@ -345,7 +345,7 @@ no successful update to that copy in this invocation. Use status for the
 last recorded times. An output failure stops the batch and leaves any
 completed writes intact.
 
-The optional [alert log](alerts.blood) compares each affected ID's stage,
+The optional [alert log](src/local/alerts.blood) compares each affected ID's stage,
 error code and review flags with the last successful log entry. A change
 emits aggregate counts, even when the number of affected IDs stays the same.
 One job can contribute to multiple counters. The log layer receives only
@@ -413,7 +413,7 @@ descriptor for a regular file, one link and no group or other access. Take
 the lock to recover from a crash. The kernel releases it on last close.
 The final-component check assumes trusted ancestors and a verified mount.
 
-For checkpoints, the [Linux probe](storage_tests.blood) stages a private
+For checkpoints, the [Linux probe](tests/backup/storage_tests.blood) stages a private
 sibling with `std.sys.AtomicFile` and calls `commit_durable_staged` with
 `.Stable`. A failed rename leaves the prior checkpoint intact. If the parent
 directory flush fails after rename, the replacement is visible but may not

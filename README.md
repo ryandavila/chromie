@@ -351,6 +351,14 @@ Use `chromie verify-local STORAGE_ROOT/ID` and
 
 ## Development
 
+[Source](src/) and [tests](tests/) share the `chromie` namespace. Blood
+discovers both trees from [package.blood](package.blood). Run commands from
+the checkout root. Start at [main.blood](src/main.blood) for CLI dispatch.
+
+- [local](src/local/) scans sources, plans coverage and runs batches.
+- [backup](src/backup/) handles Git, snapshots, replication and recovery.
+- [github](src/github/) contains the optional inventory and fetch workflow.
+
 Install Git at `/usr/bin/git`, Clang 16 or newer and the Blood version pinned in
 `package.blood` (0.0.25). Check the [platform requirements](https://github.com/anomalyco/blood#readme).
 
@@ -393,36 +401,36 @@ blood build chromie.main -o ./chromie
 ./chromie
 ```
 
-The [Git integration tests](git_tests.blood) create temporary repositories,
+The [Git integration tests](tests/backup/git_tests.blood) create temporary repositories,
 allow only local file transport and use synthetic identities. They check
 atomic fetches, rejected ref transactions and restoration after the source
 goes offline. Run them again without cached verdicts with
-`BLOOD_NO_VERDICT_CACHE=1 blood test git_tests.blood`.
+`BLOOD_NO_VERDICT_CACHE=1 blood test tests/backup/git_tests.blood`.
 
-Run `BLOOD_NO_VERDICT_CACHE=1 blood test storage_tests.blood` to repeat the
-[storage tests](storage_tests.blood). They use temporary files and a separate
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/backup/storage_tests.blood` to repeat the
+[storage tests](tests/backup/storage_tests.blood). They use temporary files and a separate
 lock holder. Blood service layers let the tests fail just the rename or the
 directory flush while other operations use the real filesystem.
 
-The [HTTP tests](http_tests.blood) need permission to bind IPv4 loopback
+The [HTTP tests](tests/github/http_tests.blood) need permission to bind IPv4 loopback
 and a system curl at `/usr/bin/curl` (tested with 8.5.0 and 8.24.0). Blood serves
 synthetic responses on ephemeral ports. The GitHub adapter also uses curl.
-Run `BLOOD_NO_VERDICT_CACHE=1 blood test github_tests.blood` to exercise
-the adapter locally. The `GitHub` service in [github.blood](github.blood)
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/github/github_tests.blood` to exercise
+the adapter locally. The `GitHub` service in [github.blood](src/github/github.blood)
 lets tests substitute a scripted sequence of pages or interrupt a request
 without access to credentials or a live provider.
-The [fetch tests](github_fetch_tests.blood) exercise native Git against
+The [fetch tests](tests/github/github_fetch_tests.blood) exercise native Git against
 disposable repositories and check synthetic authentication on loopback.
 
 ## Reading the probe
 
-In [main.blood](main.blood), the command builder has no host effects, so
+In [main.blood](src/main.blood), the command builder has no host effects, so
 its test can inspect arguments without launching Git. Blood's `needs` lists
 the services a function uses. Its `fails` lists the errors it can propagate
 with `?`. That distinction will let us substitute test services and handle
 one repository's failure without abandoning the rest.
 
-[process.blood](process.blood) uses `std.sys.run_bytes` to bound both output
+[process.blood](src/process.blood) uses `std.sys.run_bytes` to bound both output
 streams. The probe accepts up to 4096 bytes per stream, decodes successful
 stdout as UTF-8 and exits 1 on failure. Child diagnostics never appear in
 the error message. Tests use fixed shell fixtures, while the probe runs

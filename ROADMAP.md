@@ -7,13 +7,13 @@ Use synthetic data and disposable local repositories for development.
 
 ## Local sources to private Tangled repositories
 
-- **Local discovery implemented.** [Scan tests](scan_tests.blood) cover
+- **Local discovery implemented.** [Scan tests](tests/local/scan_tests.blood) cover
   working copies, bare repositories, skipped links, unsupported sources,
   path changes and redaction. A native drill also flagged a non-UTF-8 name.
   Enrollment remains explicit. Local jobs have no GitHub dependency.
 - **Offline local planning implemented.** [Version 2 jobs](examples/local-jobs.json)
   support a primary directory, explicitly listed extra paths, exclusions and
-  exact ID/path mappings. [Tests](local_plan_tests.blood) cover conflicts,
+  exact ID/path mappings. [Tests](tests/local/local_plan_tests.blood) cover conflicts,
   store binding changes, missing sources and exclusion during local capture.
   Planning alone cannot establish destination privacy or detect a replacement
   repository at the same path.
@@ -52,11 +52,11 @@ Keep provider access disabled. Recheck these probes before toolchain upgrades.
 
 | Area | Linux result | Evidence and limits |
 | --- | --- | --- |
-| Processes | Pass | [Subprocess tests](process_tests.blood) cover literal arguments, isolated environment, nonzero exits, signals, spawn failures and bounded output on both streams. [Git tests](git_tests.blood) send ref transactions through stdin. |
+| Processes | Pass | [Subprocess tests](tests/process_tests.blood) cover literal arguments, isolated environment, nonzero exits, signals, spawn failures and bounded output on both streams. [Git tests](tests/backup/git_tests.blood) send ref transactions through stdin. |
 | Timeouts | Pass | Stalled children expire even with closed pipes. A descendant in the same process group releases its lock. Detached processes remain untested. |
-| JSON | Pass | [Typed fixtures](config_tests.blood) preserve 64-bit IDs, reject ambiguous configuration and accept extra API metadata. |
-| Filesystem | Pass | [Storage tests](storage_tests.blood) distinguish rename and directory sync failures, contend across processes and recover after killing a staged writer. Power loss and the deployment mount remain untested. |
-| HTTP | Pass on loopback | [HTTP tests](http_tests.blood) exercise synthetic credentials on stdin, pagination, 401, 403, 429, 5xx, timeouts, disconnects, response limits and cross-origin isolation. The fixture handles one next link. |
+| JSON | Pass | [Typed fixtures](tests/config_tests.blood) preserve 64-bit IDs, reject ambiguous configuration and accept extra API metadata. |
+| Filesystem | Pass | [Storage tests](tests/backup/storage_tests.blood) distinguish rename and directory sync failures, contend across processes and recover after killing a staged writer. Power loss and the deployment mount remain untested. |
+| HTTP | Pass on loopback | [HTTP tests](tests/github/http_tests.blood) exercise synthetic credentials on stdin, pagination, 401, 403, 429, 5xx, timeouts, disconnects, response limits and cross-origin isolation. The fixture handles one next link. |
 | Errors | Pass | An offline source leaves its old refs intact. The next fetch succeeds and the test batch returns 2, then 0 on clean retry. Native probe failures return 1. Neither captured stream exposed planted markers. |
 | Testing | Pass | Blood service layers inject failures. Native tests use disposable files, Git repositories and local sockets. A restore after garbage collection matched every ref and sample file and passed `git fsck --full`. |
 
@@ -72,7 +72,7 @@ used the system trust store for the GitHub discovery drill.
 
 ## 2. Offline inventory and planning — complete
 
-The [planner tests](plan_tests.blood) cover paginated fixtures, exclusions,
+The [planner tests](tests/github/plan_tests.blood) cover paginated fixtures, exclusions,
 private repositories, forks, archives, identity changes and incomplete input.
 The CLI emits a deterministic redacted plan without touching backup storage.
 Two overlapping native invocations with the same config and 6,000 synthetic
@@ -87,10 +87,10 @@ capture can now execute the local part of one version 2 decision.
 
 ## 3. Local backup and restore — complete for disposable local sources
 
-[Snapshot tests](snapshot_tests.blood) cover empty and repeated captures,
+[Snapshot tests](tests/backup/snapshot_tests.blood) cover empty and repeated captures,
 branches and tags, deletions, rewinds, namespace conflicts, moved tags,
 corruption, a blocked transaction and a failed checkpoint write.
-[Restore tests](restore_tests.blood) recover both sides of divergence and
+[Restore tests](tests/backup/restore_tests.blood) recover both sides of divergence and
 restore a deleted file after garbage collection with the source offline.
 Native drills verified SHA-1 and SHA-256 stores across separate processes.
 Real power loss, sustained disk exhaustion and deployment storage remain
@@ -98,7 +98,7 @@ untested. Local commands use explicit paths independent of the planner.
 
 ## 4. Replication and recovery with local remotes — complete
 
-[Replica tests](replica_tests.blood) cover explicit ref selection, drift,
+[Replica tests](tests/backup/replica_tests.blood) cover explicit ref selection, drift,
 rejection, unsupported atomic push, changed object format, redirection,
 unconfirmed publication and retry after additional local progress.
 The native recovery drill verified the secondary after garbage collection
@@ -106,7 +106,7 @@ with both source and primary offline. Only the accepted map is replicated.
 
 ## 5. Provider validation under separate authorization
 
-The [synthetic tests](github_tests.blood) cover authenticated identity,
+The [synthetic tests](tests/github/github_tests.blood) cover authenticated identity,
 multi-relation pagination, interrupted discovery, unsafe credential input,
 strict response decoding and a loopback curl exchange.
 
@@ -123,8 +123,8 @@ at static fixtures over the private socket produced the exact redacted
 two-page plan, exit 2 for an unmapped ID and empty stderr. Production
 commands have no origin or trust override.
 
-[`backup-github`](github_fetch.blood) now supports one selected repository.
-[Offline tests](github_fetch_tests.blood) cover native Git authentication on
+[`backup-github`](src/github/github_fetch.blood) now supports one selected repository.
+[Offline tests](tests/github/github_fetch_tests.blood) cover native Git authentication on
 loopback, redirect refusal, empty repositories, ref and identity changes,
 interruption, retry, divergence and recovery. A disposable native build
 using a loopback TLS origin and test CA fetched a synthetic repository,
@@ -158,13 +158,13 @@ access. Private capture also needs Contents read access.
 
 ## 6. Unattended operation and audit
 
-[Status](status_tests.blood) and [integrity](verify_tests.blood) tests cover
+[Status](tests/backup/status_tests.blood) and [integrity](tests/backup/verify_tests.blood) tests cover
 stale checkpoints, replica lag, an optional free-space floor, missing refs,
 damaged objects and recovery after primary corruption.
 In a native drill after garbage collection, deleting one old history ref
 left `git fsck --full` clean. `verify-local` detected the loss and exited 3.
 
-The [local runner tests](batch_tests.blood) cover dry runs, lock contention,
+The [local runner tests](tests/local/batch_tests.blood) cover dry runs, lock contention,
 invalid job lists, partial failures, recovery and retries across stores.
 Enrollment is manual and the local runner enables only Git file transport.
 
@@ -191,7 +191,7 @@ run replicated snapshot 2 and cleared the alert. Restarting the timer after
 a missed event replicated snapshot 3. Both restored repositories passed
 full fsck and matched the source refs.
 
-The [alert tests](alerts_tests.blood) verify local deduplication, redaction,
+The [alert tests](tests/local/alerts_tests.blood) verify local deduplication, redaction,
 recovery and a rejected POST followed by a successful retry on loopback.
 The CLI only logs alerts locally.
 

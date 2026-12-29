@@ -206,3 +206,11 @@ test "Git restores a file and exact refs from history with the source offline" {
         assert local_git(root, "restored.git", ["show", "main:sample.txt"])? == "original\n"
     }
 }
+
+test "git version probe is bounded and takes no repository arguments" {
+    let cmd = git_version_command()
+    assert cmd.program == "/usr/bin/git"
+    assert cmd.args.len() == 1
+    assert cmd.args[0] == "--version"
+    assert cmd.timeout_ns == 5_000_000_000
+}
