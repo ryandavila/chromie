@@ -2,7 +2,13 @@ namespace chromie
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-struct LocalMapping { id: u64, source: str, destination: str }
+struct LocalMapping {
+    id: u64,
+    source: str,
+    destination: str,
+    @std.Json(omit_empty)
+    owner_did: Option<str>,
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -36,7 +42,11 @@ fn validate_selection(root: str, jobs: [LocalJob], policy: LocalSelection) fails
     let destinations = std.Set.new<str>()
     for mapping in policy.mappings {
         let .Some(source) = registered.get_view(mapping.id) else { fail .InvalidStore }
-        if source != mapping.source || !valid_destination(mapping.destination)
+        let did = destination_did(mapping.destination) ?? fail .InvalidStore
+        if mapping.owner_did is .Some(owner) {
+            if !valid_plc_did(owner) || owner == did { fail .InvalidStore }
+        }
+        if source != mapping.source
             || !ids.insert(mapping.id) || !destinations.insert(mapping.destination.clone()) { fail .InvalidStore }
     }
 }

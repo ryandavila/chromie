@@ -192,6 +192,21 @@ ID. The local batch runner still requires manual enrollment.
   `visibility: "private"` passes. The schema treats an absent field as
   public. Block publication if the manifest is unavailable. A failed
   anonymous request can also reflect a network or lookup error.
+- **Offline manifest check**. The [validator](src/tangled/manifest.blood)
+  reads a bounded `com.atproto.repo.getRecord` response under the job lock.
+  Match the exact `at://REPO_DID/org.tangled.repo.manifest/self` URI,
+  record type, declared owner DID and private visibility. A rename keeps
+  the [repository DID](https://tangled.org/docs/reference/identifiers/).
+  A transfer breaks the owner pin. The CID check only validates its shape.
+  The file provides no evidence of provenance, knot identity or freshness.
+  Never use the offline result to authorize a write.
+- **Live manifest access**. In CLI 0.1.0 the
+  [Git helper](https://tangled.org/tangled.org/core/blob/cli-v0.1.0/cli/src/commands/git.rs)
+  requests a push token. The [knot reader](https://tangled.org/tangled.org/core/blob/cli-v0.1.0/knot2/crates/knot-xrpc/src/lib.rs)
+  checks the requested XRPC method. The [CLI API command](https://tangled.org/tangled.org/core/blob/cli-v0.1.0/cli/src/commands/api.rs)
+  sends a plain appview request. Establish an authenticated direct
+  `getRecord` path before relying on live visibility. Never repurpose
+  the Git token or read the CLI's OAuth files.
 - **Renewal**. The 0.1.0 helper requests a 240-second Git token. A later
   successful invocation can demonstrate repeated access while the underlying
   OAuth session is still valid. Test OAuth renewal independently.

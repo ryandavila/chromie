@@ -33,9 +33,15 @@ Use synthetic data and disposable local repositories for development.
   the Git token lifetime requested by CLI 0.1.0. The same OAuth session
   may have remained valid throughout. An accelerated loopback drill stopped
   when the synthetic helper lost access.
-- **Next.** Verify the mapped repository's identity and explicit private
-  visibility automatically. Test OAuth renewal separately. Keep writes to
-  Tangled disabled.
+- **Offline manifest check implemented.** [Synthetic tests](tests/tangled/manifest_tests.blood)
+  cover the owner pin, changed identity, missing or public visibility,
+  duplicate fields, excluded jobs, redaction and lock contention.
+  A matching file cannot establish live privacy.
+- **Next.** Find a supported Tangled CLI path for a fresh authenticated
+  `com.atproto.repo.getRecord` read on the pinned knot. CLI 0.1.0's
+  Git helper and `util api` do not supply that method's credential.
+  Verify the live identity, visibility and object format before any write.
+  Test OAuth renewal separately. Keep writes to Tangled disabled.
   See [provider validation](#5-provider-validation-under-separate-authorization).
 
 ## 0. Git probe — complete

@@ -12,6 +12,7 @@
       {
         "id": 1,
         "source": "/srv/projects/alpha",
+        "owner_did": "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
         "destination": "https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
       }
     ]

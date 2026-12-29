@@ -76,7 +76,7 @@ fn input_failure(error: InputError) -> u8 needs { std.sys.Stdio } {
 }
 
 fn offline(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let usage = "usage: chromie [scan-local SOURCES [ROOT] | plan-local ROOT | run-local ROOT [--dry-run | --log-alerts] | backup-local SOURCE STORE | status-local STORE [MIN_FREE_BYTES] | verify-local STORE [REPLICA] | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET | check-config CONFIG | plan CONFIG INVENTORY | plan-github CONFIG TOKEN_FILE | backup-github CONFIG ID TOKEN_FILE]"
+    let usage = "usage: chromie [scan-local SOURCES [ROOT] | plan-local ROOT | check-tangled-manifest ROOT ID RECORD | run-local ROOT [--dry-run | --log-alerts] | backup-local SOURCE STORE | status-local STORE [MIN_FREE_BYTES] | verify-local STORE [REPLICA] | restore-local STORE NUMBER TARGET | replicate-local STORE REPLICA | restore-replica REPLICA TARGET | check-config CONFIG | plan CONFIG INVENTORY | plan-github CONFIG TOKEN_FILE | backup-github CONFIG ID TOKEN_FILE]"
     if args.len == 1 && args[0] == "--help" { return print_line(usage) }
     let planning = args.len == 3 && args[0] == "plan"
     if !planning && (args.len != 2 || args[0] != "check-config") { return fatal(usage) }
@@ -135,6 +135,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys
     if args.is_empty() { return probe(git_version_command()) }
     if args[0] == "scan-local" && (args.len() == 2 || args.len() == 3) { return run_scan(args) }
     if args[0] == "plan-local" && args.len() == 2 { return run_local_plan(args[1]) }
+    if args[0] == "check-tangled-manifest" && args.len() == 4 {
+        return run_manifest_check(args[1], args[2], args[3])
+    }
     if args.len() == 4 && args[0] == "backup-github" {
         return run_github_backup(args)
     }

@@ -1,0 +1,120 @@
+namespace chromie
+
+fn manifest_fixture() -> str {
+    r#"{
+        "uri":"at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/org.tangled.repo.manifest/self",
+        "cid":"bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "value":{
+            "$type":"org.tangled.repo.manifest",
+            "createdAt":"2026-01-01T00:00:00Z",
+            "description":"sensitive-canary",
+            "declaration":{"owner":"did:plc:bbbbbbbbbbbbbbbbbbbbbbbb","name":"alpha"},
+            "visibility":"private"
+        }
+    }"#
+}
+
+fn mapped_example() -> LocalMapping {
+    LocalMapping {
+        id: 2, source: "/source",
+        owner_did: .Some("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"),
+        destination: "https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    }
+}
+
+test "private visibility must be present, exact and unambiguous" {
+    let mapping = mapped_example()
+    let text = manifest_fixture()
+    assert manifest_matches(mapping, text)
+    for bad in [
+        text.replace("private", "public"), text.replace("private", "Private"),
+        text.replace("private", "private "), text.replace("visibility", "other"),
+        text.replace("\"private\"", "null"), text.replace("\"private\"", "true"),
+        text.replace("\"private\"", r#""public","visibility":"private""#),
+        text.replace("\"private\"", r#""private","visibilit\u0079":"public""#),
+        text.replace("\"value\":", r#""value":{},"value":"#),
+        text.replace("\"value\":", r#""error":"forbidden","value":"#),
+        "$text{}", "{}", "{",
+    ] { assert !manifest_matches(mapping, bad) }
+}
+
+test "manifest binds the exact repository and owner across renames and rejects transfers" {
+    let mapping = mapped_example()
+    let text = manifest_fixture()
+    assert manifest_matches(mapping, text.replace("alpha", "renamed.project"))
+    for bad in [
+        text.replace("plc:aaaa", "plc:cccc"), text.replace("plc:bbbb", "plc:cccc"),
+        text.replace("/self", "/other"), text.replace("/self", "/self?query"),
+        text.replace("org.tangled.repo.manifest", "org.tangled.repo.other"),
+        text.replace(r#"$type"#, "type"), text.replace("2026-01", "2026-99"),
+        text.replace("bafyre", "xyz123"), text.replace("alpha", "../alpha"),
+        text.replace("alpha", ""), text.replace("alpha", ".."),
+        text.replace("\"owner\":", r#""owner":"changed","owner":"#),
+        text.replace("\"uri\":", r#""uri":"other","uri":"#),
+    ] { assert !manifest_matches(mapping, bad) }
+    mapping.destination = mapping.destination.replace("knot1", "other")
+    assert !manifest_matches(mapping, text)
+}
+
+fn pinned_jobs(root: str) -> str {
+    local_policy_fixture(root).replace("\"destination\":", r#""owner_did":"did:plc:bbbbbbbbbbbbbbbbbbbbbbbb","destination":"#)
+}
+
+test "manifest check is offline, redacts both outcomes and never grants publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let stores = "$root/stores"
+        std.sys.Fs.create_dir_mode(stores, 0o700)?
+        let jobs = pinned_jobs(root)
+        std.sys.write_text("$stores/jobs.json", jobs)?
+        let path = "$root/record"
+        std.sys.write_text(path, manifest_fixture())?
+        assert run_manifest_check(stores, "2", path) == 0
+        std.sys.write_text(path, manifest_fixture().replace("private", "public"))?
+        assert run_manifest_check(stores, "2", path) == 2
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "{\"offline\":true,\"manifest_matches\":true,\"publication_allowed\":false}\n{\"offline\":true,\"manifest_matches\":false,\"publication_allowed\":false}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert read_state_file("$stores/jobs.json")? == jobs
+        assert !std.sys.Fs.exists("$stores/2")?
+    }
+}
+
+test "manifest check rejects inactive or unpinned jobs, unsafe inputs and lock contention" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let stores = "$root/stores"
+        std.sys.Fs.create_dir_mode(stores, 0o700)?
+        let path = "$root/sensitive-canary"
+        std.sys.write_text(path, manifest_fixture())?
+        let jobs = pinned_jobs(root)
+        for bad in [
+            local_policy_fixture(root), jobs.replace("plc:bbbb", "plc:0000"),
+            jobs.replace("bbbbbbbbbbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaaaaaaaaaa"),
+            jobs.replace("one/backup.git", "two/source"),
+            jobs.replace("two/source\",\"owner_did", "one/source\",\"owner_did"),
+        ] {
+            std.sys.write_text("$stores/jobs.json", bad)?
+            assert run_manifest_check(stores, "2", path) == 3
+        }
+        std.sys.write_text("$stores/jobs.json", jobs)?
+        for number in ["1", "0", "02", "3", "bad"] { assert run_manifest_check(stores, number, path) == 3 }
+        std.sys.Fs.symlink(path, "$root/link")?
+        assert run_manifest_check(stores, "2", "$root/link") == 3
+        assert run_manifest_check(stores, "2", "$root/missing") == 3
+        let large = "x"
+        for _ in 0..17 { large = "$large$large" }
+        std.sys.write_text(path, large)?
+        assert run_manifest_check(stores, "2", path) == 3
+        let lock = batch_lock(stores)?
+        defer std.sys.Fs.close_quiet(move lock)
+        assert run_manifest_check(stores, "2", path) == 4
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert !errors.contains(root) && !errors.contains("canary") && !errors.contains("did:plc")
+    }
+}

@@ -62,17 +62,6 @@ fn check_rules(owner: str, rules: std.Vec<str>) fails { ConfigError } {
     }
 }
 
-// Only the explicit knot and canonical repository DID shape under evaluation.
-fn valid_destination(url: str) -> bool {
-    let prefix = "https://knot1.tangled.sh/did:plc:"
-    if !url.starts_with(prefix) || url.len() != prefix.len() + 24 { return false }
-    for i in prefix.len()..url.len() {
-        let b = url.byte(i)
-        if !std.text.is_ascii_lower(b) && !(b >= '2' && b <= '7') { return false }
-    }
-    true
-}
-
 fn normalized_root(root: str) -> bool {
     if !root.starts_with("/") || root == "/" || std.path.normalize(root) != root { return false }
     for i in 0..root.len() {
@@ -93,7 +82,7 @@ fn validate_config(config: Config) fails { ConfigError } {
     for mapping in config.mappings {
         if mapping.id == 0 { fail .InvalidId }
         if !valid_name(config.owner, mapping.full_name) { fail .InvalidName }
-        if !valid_destination(mapping.destination) { fail .InvalidDestination }
+        if destination_did(mapping.destination).is_none() { fail .InvalidDestination }
         if !ids.insert(mapping.id) || !names.insert(std.text.ascii_lower_str(mapping.full_name))
             || !destinations.insert(mapping.destination.clone()) { fail .Duplicate }
     }

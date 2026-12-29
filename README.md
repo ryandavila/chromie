@@ -60,6 +60,31 @@ is mounted before [enrolling it](#run-several-local-backups). Exit 3 means
 invalid setup or output failure. Exit 4 means the storage root is busy.
 Planning never creates stores or changes the job list.
 
+## Check a Tangled manifest offline
+
+`chromie check-tangled-manifest ROOT ID RECORD` compares a saved
+[`getRecord` response](examples/tangled-manifest.json) with a non-excluded
+version 2 job. Pin the owner's account DID as `owner_did` on that mapping.
+Existing mappings without it still work for local planning and backups.
+Use the synthetic files to try the check without a login or a network call.
+
+```sh
+(
+  set -eu
+  umask 077
+  root=$(mktemp -d /tmp/chromie-manifest.XXXXXXXX)
+  trap 'rm -f -- "$root/jobs.json"; rmdir -- "$root"' EXIT
+  cp examples/local-jobs.json "$root/jobs.json"
+  ./chromie check-tangled-manifest "$root" 1 examples/tangled-manifest.json
+)
+```
+
+Exit 0 means the supplied record matches the repository DID, owner and
+explicit private visibility. Exit 2 means a mismatch or invalid JSON.
+Exit 3 indicates a setup, file or output error. Exit 4 means the root is busy.
+The record must be a regular UTF-8 file up to 64 KiB. A file can be stale
+or forged. **Publication stays disabled even on a match.**
+
 ## Check a Tangled destination manually
 
 For an authorized read-only check after OAuth login as the dedicated
@@ -358,6 +383,7 @@ the checkout root. Start at [main.blood](src/main.blood) for CLI dispatch.
 - [local](src/local/) scans sources, plans coverage and runs batches.
 - [backup](src/backup/) handles Git, snapshots, replication and recovery.
 - [github](src/github/) contains the optional inventory and fetch workflow.
+- [tangled](src/tangled/) checks destination identities and manifest records offline.
 
 Install Git at `/usr/bin/git`, Clang 16 or newer and the Blood version pinned in
 `package.blood` (0.0.25). Check the [platform requirements](https://github.com/anomalyco/blood#readme).

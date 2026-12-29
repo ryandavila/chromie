@@ -1,0 +1,91 @@
+namespace chromie
+
+fn lower_base32(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_lower(b) && !(b >= '2' && b <= '7') { return false }
+    }
+    true
+}
+
+fn valid_plc_did(did: str) -> bool {
+    let key = did.strip_prefix("did:plc:") ?? return false
+    key.len() == 24 && lower_base32(key)
+}
+
+fn destination_did(url: str) -> Option<str> {
+    let did = url.strip_prefix("https://knot1.tangled.sh/") ?? return .None
+    if valid_plc_did(did) { .Some(did) } else { .None }
+}
+
+// com.atproto.repo.getRecord returns an envelope around the manifest.
+// Decode only the fields needed here. Never log provider metadata.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ManifestRecord { uri: str, cid: str, value: TangledManifest }
+
+@derive(std.Json)
+struct TangledManifest {
+    @std.Json(rename: r#"$type"#)
+    record_type: str,
+    @std.Json(rename: "createdAt")
+    created_at: str,
+    declaration: TangledDeclaration,
+    visibility: str,
+}
+
+@derive(std.Json)
+struct TangledDeclaration { owner: str, name: str }
+
+// A file can describe a matching repository without proving its current state.
+fn manifest_matches(mapping: LocalMapping, text: str) -> bool {
+    let .Some(owner) = mapping.owner_did else { return false }
+    let did = destination_did(mapping.destination) ?? return false
+    if !valid_plc_did(owner) || did == owner { return false }
+    let record = std.json.decode<ManifestRecord>(text) ?? return false
+    let value = record.value
+    // Check the record CID's shape only. No content authentication here.
+    if record.cid.len() != 59 || !record.cid.starts_with("bafyre") || !lower_base32(record.cid) {
+        return false
+    }
+    if record.uri != "at://$did/org.tangled.repo.manifest/self"
+        || value.record_type != "org.tangled.repo.manifest" || value.visibility != "private"
+        || value.declaration.owner != owner || (try std.time.parse_rfc3339(value.created_at)).is_err() {
+        return false
+    }
+    valid_record_key(value.declaration.name)
+}
+
+fn valid_record_key(name: str) -> bool {
+    if name.is_empty() || name.len() > 512 || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != ':' && b != '~' {
+            return false
+        }
+    }
+    true
+}
+
+fn run_manifest_check(root: str, number: str, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let id = std.num.parse_u64(number) ?? return fatal("invalid local job ID")
+    if id == 0 || "$id" != number { return fatal("invalid local job ID") }
+    let lock = try { batch_lock(root)? } catch {
+        error => return backup_failure(error),
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let jobs = local_jobs(root) ?? return fatal("invalid or unreadable local jobs")
+    let .Some(policy) = jobs.selection else { return fatal("manifest check requires jobs version 2") }
+    for mapping in policy.mappings {
+        if mapping.id != id || policy.exclude.contains(mapping.source) { continue }
+        if mapping.owner_did.is_none() { return fatal("mapping requires an owner DID") }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536) ?? return fatal("cannot read manifest")
+        let text = bytes.to_str() ?? return fatal("manifest must be UTF-8")
+        let matches = manifest_matches(mapping, text)
+        if print_line("{\"offline\":true,\"manifest_matches\":$matches,\"publication_allowed\":false}") != 0 {
+            return 3
+        }
+        return if matches { 0 } else { 2 }
+    }
+    fatal("job has no active Tangled mapping")
+}
