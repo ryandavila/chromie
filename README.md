@@ -60,6 +60,40 @@ is mounted before [enrolling it](#run-several-local-backups). Exit 3 means
 invalid setup or output failure. Exit 4 means the storage root is busy.
 Planning never creates stores or changes the job list.
 
+## Check a Tangled destination manually
+
+For an authorized read-only check after OAuth login as the dedicated
+`chromie` account, run `bash scripts/check-tangled-read.sh HANDLE` from
+the checkout. Enter the repository DID at the hidden prompt. This check
+supports only `knot1.tangled.sh`. Verify the DID and private visibility in
+the owner's settings separately. Never enter an OAuth callback or token.
+
+The [script](scripts/check-tangled-read.sh) uses sudo to run Git in a
+temporary bare repository. It tries `ls-remote` without credentials first.
+If that fails, Git can request a short-lived, push-capable token from the
+Tangled CLI for a read. The CLI can refresh its session. No refs or
+credentials are printed. No persistent Git settings are changed.
+
+| Result | Meaning |
+| --- | --- |
+| `authenticated_read` | Git requested and accepted credentials and listed refs successfully. |
+| `anonymous_readable` | Stop and check visibility. No helper was used. |
+| `no_credential_request` | Git failed before invoking the helper. Check connectivity and the target. |
+| `helper_read_failed` | Git requested credentials but the read failed. Check login, access and the target. |
+| `inconclusive` | The read succeeded without a confirmed credential exchange. |
+
+To check repeated access, run `bash scripts/check-tangled-read.sh HANDLE --repeat`.
+After the first authenticated read, the script waits five minutes, then
+repeats both probes in a fresh bare repository under the same service account.
+It stops on the first failure. Only two successful checks produce
+`repeat_read_ok`. Leave the terminal open and avoid running `tangled auth status`
+in between, since that command can refresh the session.
+
+Five minutes exceeds the Git token lifetime requested by Tangled CLI 0.1.0.
+The longer-lived OAuth session may still be valid throughout the check.
+Even a successful authenticated read cannot establish repository ownership,
+private visibility or permission to publish.
+
 ## Try a local recovery drill
 
 Build the binary first. This example uses only a disposable source and

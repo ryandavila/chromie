@@ -17,8 +17,21 @@ Use synthetic data and disposable local repositories for development.
   store binding changes, missing sources and exclusion during local capture.
   Planning alone cannot establish destination privacy or detect a replacement
   repository at the same path.
-- **Next.** Validate Tangled identity, privacy and unattended credentials separately
-  before enabling remote writes. See [provider validation](#5-provider-validation-under-separate-authorization).
+- **Tangled preflight.** The service account reported a valid login but CLI
+  0.1.0 could not find the private repository by DID through `repo view`.
+  The [direct read check](scripts/check-tangled-read.sh) distinguished
+  anonymous access, successful authentication, rejected credentials and
+  connection failure on loopback with a synthetic helper. In a live homelab
+  run the operator reported `authenticated_read`. The anonymous attempt
+  failed, then `git ls-remote` succeeded from a temporary bare repository
+  as `chromie` using the command-scoped helper and direct knot DID URL.
+  The operator independently confirmed the private setting in Tangled's
+  web interface. The check neither downloaded Git objects nor pushed refs.
+- **Next.** Run the five-minute `--repeat` check on the homelab. An accelerated
+  loopback drill passed with a fresh bare repository per read and stopped
+  when the synthetic helper lost access. Automated identity and visibility
+  checks and OAuth renewal remain open. Keep remote writes disabled.
+  See [provider validation](#5-provider-validation-under-separate-authorization).
 
 ## 0. Git probe — complete
 
@@ -130,9 +143,11 @@ access. Private capture also needs Contents read access.
   drill configuration to that repository.
   Test access loss, retry and offline recovery before scheduling capture.
   Measure full-fetch time and peak space before choosing a space reserve.
-- Verify direct repository-DID resolution, private visibility, object format,
-  helper scope and bare Git access under the service account. Test expiry,
-  restart, renewal and revocation without prompting or leaking credentials.
+- Verify the intended owner, repository DID, knot, explicit private
+  visibility and compatible object format independently of Git read access.
+  Repeat the direct read in a fresh process after the helper token lifetime.
+  Separately test OAuth expiry, restart, renewal and revocation without
+  prompting or leaking credentials.
 - Keep writes disabled until privacy checks work and a specific remote push
   is authorized. Then verify atomic publication and restoration from the
   approved private target. Document any unsupported operation as a blocker.

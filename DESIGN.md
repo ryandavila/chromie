@@ -175,12 +175,26 @@ ID. The local batch runner still requires manual enrollment.
   from the account's personal data server on each push. Bootstrap OAuth once
   interactively as the dedicated service user with
   `tangled auth login <handle> --no-browser`. Protect the callback and retain
-  a private, writable session directory across restarts. Use
-  `tangled auth setup-git --repo <repository-DID> --user <handle>` as a
-  candidate for setup in the backup repository. Verify bare-repository and
-  direct-knot support before relying on it. Never infer private targets by
-  handle or install a global helper.
-- **Renewal**. Per-push tokens still depend on the longer-lived OAuth session.
+  a private, writable session directory across restarts. In CLI 0.1.0,
+  [repository lookup](https://tangled.org/tangled.org/core/blob/cli-v0.1.0/cli/src/context.rs)
+  goes through the appview even for a DID. Both `repo view` and
+  [helper setup](https://tangled.org/tangled.org/core/blob/cli-v0.1.0/cli/src/commands/git.rs)
+  depend on that lookup. A missing index entry leaves visibility unknown.
+  The [manual check](scripts/check-tangled-read.sh) uses a direct
+  [knot URL](https://tangled.org/docs/reference/identifiers/) with a
+  command-scoped Git helper and a pinned account. The helper requests a
+  push token. The [knot reader](https://tangled.org/tangled.org/core/blob/cli-v0.1.0/knot2/crates/knot-xrpc/src/lib.rs)
+  accepts both fetch and push tokens in that release. Never infer targets or
+  install a global helper.
+- **Visibility**. Require a current, authenticated
+  [repository manifest](https://tangled.org/tangled.org/core/blob/cli-v0.1.0/lexicons/org/tangled/repo/manifest.json)
+  for the pinned identity before publication. Only explicit
+  `visibility: "private"` passes. The schema treats an absent field as
+  public. Block publication if the manifest is unavailable. A failed
+  anonymous request can also reflect a network or lookup error.
+- **Renewal**. The 0.1.0 helper requests a 240-second Git token. A later
+  successful invocation can demonstrate repeated access while the underlying
+  OAuth session is still valid. Test OAuth renewal independently.
   According to `tangled auth status --help`, status refreshes sessions when
   needed. Under the same HOME and account, test helper access across expiry
   and restart, then test explicit status refresh separately. Check the pinned
