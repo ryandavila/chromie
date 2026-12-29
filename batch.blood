@@ -1,7 +1,6 @@
 namespace chromie
 
-// This inventory is intentionally distinct from the provider configuration.
-// All paths are local. Neither a job nor its replica can enroll itself.
+// Source and replica paths are local. Neither can enroll itself.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 struct LocalJob {
@@ -16,12 +15,19 @@ struct LocalJobs {
     version: u64,
     min_free_bytes: u64,
     repositories: std.Vec<LocalJob>,
+    @std.Json(omit_empty)
+    selection: Option<LocalSelection> = .None,
 }
 
 fn local_jobs(root: str) -> LocalJobs needs { std.sys.Fs } fails { BackupError } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$root/jobs.json", 1_048_576) ?? fail .Storage
-    let jobs = std.json.decode<LocalJobs>(bytes.to_str() ?? fail .InvalidStore) ?? fail .InvalidStore
-    if jobs.version != 1 || jobs.repositories.is_empty() { fail .InvalidStore }
+    let text = bytes.to_str() ?? fail .InvalidStore
+    let jobs = std.json.decode<LocalJobs>(text) ?? fail .InvalidStore
+    if jobs.repositories.is_empty() { fail .InvalidStore }
+    if jobs.version == 1 {
+        let field = std.json.Cursor.new(text).get_field("selection") ?? fail .InvalidStore
+        if field.is_some() { fail .InvalidStore }
+    } else if jobs.version != 2 || jobs.selection.is_none() { fail .InvalidStore }
     let ids = std.Set.new<u64>()
     let paths = std.Vec.new<str>()
     paths.push("$root/")
@@ -40,7 +46,16 @@ fn local_jobs(root: str) -> LocalJobs needs { std.sys.Fs } fails { BackupError }
     for index in 1..paths.len() {
         if paths[index].starts_with(paths[index - 1]) { fail .UnsafePath }
     }
+    if jobs.selection is .Some(policy) { validate_selection(root, jobs.repositories, policy)? }
     jobs
+}
+
+fn excluded_sources(jobs: LocalJobs) -> std.Set<str> {
+    let excluded = std.Set.new<str>()
+    if jobs.selection is .Some(policy) {
+        for path in policy.exclude { excluded.insert(path.clone()) }
+    }
+    excluded
 }
 
 // Lock the existing directory itself on Linux. Replacing jobs.json cannot
@@ -155,7 +170,9 @@ fn run_batch(root: str, mode: BatchMode) -> u8
     let dry_run = mode == .Preview
     let alerts = AlertState { issues: std.Map.new<str, Issue>() }
     let code: u8 = 0
+    let excluded = excluded_sources(jobs)
     for job in jobs.repositories {
+        if excluded.contains(job.source) { continue }
         let start = std.sys.Clock.now()
         let event = JobEvent { run: "$run", id: "${job.id}", dry_run, error: .None, changed: .None }
         try { run_job(root, job, jobs.min_free_bytes, mut event)? } catch {

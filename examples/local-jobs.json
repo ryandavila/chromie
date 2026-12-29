@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "min_free_bytes": 1073741824,
+  "repositories": [
+    {"id": 1, "source": "/srv/projects/alpha"},
+    {"id": 2, "source": "/srv/extra/beta"}
+  ],
+  "selection": {
+    "sources": "/srv/projects",
+    "exclude": ["/srv/projects/scratch"],
+    "mappings": [
+      {
+        "id": 1,
+        "source": "/srv/projects/alpha",
+        "destination": "https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  }
+}

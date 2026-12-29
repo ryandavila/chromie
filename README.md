@@ -2,16 +2,63 @@
 
 Chromie is a personal Git backup utility in [Blood](https://blood-lang.org/),
 named after the Bronze Dragonflight's time traveler. The goal is one hourly
-Linux job that reads GitHub, keeps local bare backups and updates explicitly
-mapped private Tangled repositories. Development machines can keep pushing
-to GitHub as usual.
+Linux job that backs up Git repositories already on the homelab and
+updates explicitly mapped private Tangled repositories.
 
-**Chromie can back up, replicate and restore local Git repositories.** It also
-validates configuration and plans backups from offline fixtures or the
-GitHub API. Running without arguments checks Git's version. Live discovery
-is unverified. Hourly systemd examples cover local jobs only. GitHub fetch,
-Tangled replication and Discord delivery are still planned. Keep an
-independent backup while testing.
+**Chromie can scan, back up, replicate and restore local Git repositories.**
+Local commands need no GitHub account or token. They capture committed local
+branches and tags as they exist on disk. Changes on other machines need to
+reach those local refs before Chromie can protect them. Remote-tracking
+branches and uncommitted files are outside the snapshot.
+
+Hourly systemd examples cover local jobs only. Tangled replication and
+Discord delivery are still planned. The optional GitHub commands are
+separate experiments. Running without arguments checks Git's version.
+Keep an independent backup while testing.
+
+## Scan a local repository directory
+
+Run `chromie scan-local SOURCES` with the canonical absolute path to a
+trusted directory containing repositories. It checks immediate children,
+including ordinary working copies and bare repositories. It prints counts
+only. It never fetches, enrolls a source, chooses a destination or writes
+to a repository.
+
+If you already have a [local job list](#run-several-local-backups), run
+`chromie scan-local SOURCES ROOT` to compare it against the same directory.
+`unlisted` counts discovered repositories absent from `ROOT/jobs.json`.
+`unmatched` counts jobs whose source was not found, including jobs outside
+that directory. Both fields are null without a job list. Matching checks
+paths only. Use `verify-local` to check a backup's integrity.
+
+Exit 2 flags a mismatch, skipped symlinks or unsupported entries such as
+linked worktrees, detached HEADs and invalid filenames. Exit 3 indicates
+a setup or output failure. Keep backup stores outside the source directory.
+
+## Plan local coverage
+
+Use `chromie plan-local ROOT` to check a version 2 `ROOT/jobs.json` before
+enrolling or running jobs. Keep the root private (0700) and the file private
+(0600) outside the checkout. Start with the [synthetic example](examples/local-jobs.json).
+
+- Set `selection.sources` to the directory to scan one level deep. List
+  each job in `repositories` with a stable positive ID and its absolute
+  source path. An extra repository elsewhere goes in the same list. Chromie
+  checks that path directly without scanning its siblings.
+- Use `selection.exclude` for exact paths to skip. It applies to planning,
+  local capture and replication, including mapped jobs.
+- Leave `selection.mappings` empty for local backups only. For each intended
+  Tangled copy, pin the job ID, exact source path and direct repository DID
+  URL. The example plans a second copy for job 1 and keeps job 2 local.
+  **No command publishes to Tangled.** The planner cannot prove privacy.
+
+The offline plan prints IDs, decisions and counts. Exit 2 means review is
+needed. Check for unlisted repositories, skipped links, unsupported sources,
+unavailable jobs or a store bound to a different source. For a new job,
+`needs_enrollment` means the store is missing. Confirm the intended storage
+is mounted before [enrolling it](#run-several-local-backups). Exit 3 means
+invalid setup or output failure. Exit 4 means the storage root is busy.
+Planning never creates stores or changes the job list.
 
 ## Try a local recovery drill
 
@@ -87,9 +134,10 @@ directory in place. To list available numbers in a store, run
 ## Run several local backups
 
 `run-local ROOT [--dry-run | --log-alerts]` reads `ROOT/jobs.json` and processes each
-enrolled repository in order. Use a trusted, existing directory (0700)
-and a private file (0600) outside the checkout. This local-only list is
-separate from the provider configuration. For example,
+enrolled, non-excluded repository in order. Use a trusted, existing directory
+(0700) and a private file (0600) outside the checkout. Version 2 supports
+[local selection](#plan-local-coverage). Version 1 still runs without a
+selection policy. For example,
 
 ```json
 {
@@ -113,7 +161,7 @@ copies and compare source refs without fetching or writing. Replace
 and whether the source changed. Ancestry and promotion of new objects
 remain unknown until capture. Omit `--dry-run` to update the backups.
 
-Each stdout line is a JSON result for one ID. Exit 2 means at least one
+Each stdout line is a JSON result for one processed ID. Exit 2 means at least one
 job needs review. Later jobs still run. Exit 3 means setup or output
 failed and 4 means a competing batch holds the root lock. A replica
 failure leaves the primary snapshot available. Retry with the same paths.
@@ -182,7 +230,7 @@ must restore independently and pass `git fsck --full`. The script removes
 the fixtures, runtime units and timer stamp on exit. Journal entries remain.
 No unit is enabled. Reboot recovery requires a separate test.
 
-## Try an offline plan
+## Try an optional GitHub inventory plan
 
 After building the binary, run the included synthetic example.
 

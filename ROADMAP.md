@@ -1,9 +1,24 @@
 # Chromie roadmap
 
-Local replication is verified. Provider testing requires separate authorization. Review
-[the design](DESIGN.md) first. Each milestone ends with reproducible tests, native execution
-and a short record of limitations. Use synthetic data and disposable local
-repositories unless a specific live operation has been authorized.
+The primary workflow starts with existing repositories on the homelab.
+GitHub inventory is optional. Provider testing
+requires separate authorization. Review [the design](DESIGN.md) first.
+Use synthetic data and disposable local repositories for development.
+
+## Local sources to private Tangled repositories
+
+- **Local discovery implemented.** [Scan tests](scan_tests.blood) cover
+  working copies, bare repositories, skipped links, unsupported sources,
+  path changes and redaction. A native drill also flagged a non-UTF-8 name.
+  Enrollment remains explicit. Local jobs have no GitHub dependency.
+- **Offline local planning implemented.** [Version 2 jobs](examples/local-jobs.json)
+  support a primary directory, explicitly listed extra paths, exclusions and
+  exact ID/path mappings. [Tests](local_plan_tests.blood) cover conflicts,
+  store binding changes, missing sources and exclusion during local capture.
+  Planning alone cannot establish destination privacy or detect a replacement
+  repository at the same path.
+- **Next.** Validate Tangled identity, privacy and unattended credentials separately
+  before enabling remote writes. See [provider validation](#5-provider-validation-under-separate-authorization).
 
 ## 0. Git probe — complete
 
@@ -101,7 +116,7 @@ left `git fsck --full` clean. `verify-local` detected the loss and exited 3.
 
 The [local runner tests](batch_tests.blood) cover dry runs, lock contention,
 invalid job lists, partial failures, recovery and retries across stores.
-Enrollment is manual and file transport is the only enabled Git protocol.
+Enrollment is manual and the local runner enables only Git file transport.
 
 On Ubuntu 24.04, the [development setup](scripts/setup-dev.sh) passed a
 fresh user install and repeat run. Blood 0.0.25 and Clang 18 passed all 89

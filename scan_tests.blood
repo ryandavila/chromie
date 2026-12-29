@@ -1,0 +1,79 @@
+namespace chromie
+
+test "local discovery finds direct worktrees and bare repos without exposing or changing them" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        std.sys.Fs.rename("$root/source", "$root/private canary")?
+        std.sys.Fs.create_dir_mode("$root/group", 0o700)?
+        repositories("$root/group")?
+        let refs = ref_map(root, "private canary")?
+        let entries = std.sys.Fs.list(root)?
+        assert run_scan(["scan-local", root.clone()]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains(root) && !out.contains("canary") && !out.contains("backup.git")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let scan = std.json.decode<LocalScan>(out)?
+        assert scan.worktrees == 1 && scan.bare == 1 && scan.unsupported == 0
+        assert scan.unlisted.is_none() && scan.unmatched.is_none()
+        assert std.sys.Fs.list(root)? == entries
+        assert ref_map(root, "private canary")? == refs
+    }
+}
+
+test "local discovery skips links and reports unsupported Git layouts without blocking a sibling" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        repositories(root)?
+        std.sys.Fs.symlink("$root/source", "$root/alias")?
+        std.sys.Fs.create_dir_mode("$root/gitfile", 0o700)?
+        std.sys.write_text("$root/gitfile/.git", "gitdir: $root/source/.git\n")?
+        std.sys.Fs.create_dir_mode("$root/linked", 0o700)?
+        std.sys.Fs.symlink("$root/source/.git", "$root/linked/.git")?
+        let _ = local_git(root, "source", ["checkout", "--detach", "--quiet"])?
+        assert run_scan(["scan-local", root.clone()]) == 2
+        let scan = std.json.decode<LocalScan>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert scan.worktrees == 0 && scan.bare == 1
+        assert scan.symlinks == 1 && scan.unsupported == 3
+        assert (try scan_local("$root/alias", .None)).is_err()
+        assert (try scan_local("$root/source", .None)).is_err()
+    }
+}
+
+test "local discovery compares exact job paths without enrolling, writing or following remotes" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let sources = "$root/repos"
+        let stores = "$root/stores"
+        std.sys.Fs.create_dir_mode(sources, 0o700)?
+        std.sys.Fs.create_dir_mode(stores, 0o700)?
+        repositories(sources)?
+        let jobs = LocalJobs { version: 1, min_free_bytes: 0, repositories: [
+            LocalJob { id: 1, source: "$sources/source", replica: .None },
+            LocalJob { id: 2, source: "$sources/backup.git", replica: .None },
+        ] }
+        let config = std.json.encode(jobs)
+        std.sys.write_text("$stores/jobs.json", config)?
+        let args = ["scan-local", sources.clone(), stores.clone()]
+        assert run_scan(args) == 0
+        let ok = std.json.decode<LocalScan>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert ok.unlisted == .Some(0) && ok.unmatched == .Some(0)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Fs.rename("$sources/source", "$sources/renamed")?
+        assert run_scan(args) == 2
+        let changed = std.json.decode<LocalScan>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert changed.unlisted == .Some(1) && changed.unmatched == .Some(1)
+        assert std.sys.Fs.list(stores)?.len() == 1
+        assert read_state_file("$stores/jobs.json")? == config
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_scan(["scan-local", sources.clone(), root.clone()]) == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains(root)
+    }
+}

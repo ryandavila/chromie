@@ -1,0 +1,119 @@
+namespace chromie
+
+fn local_policy_fixture(root: str) -> str {
+    r#"{
+        "version":2,"min_free_bytes":0,
+        "repositories":[
+            {"id":1,"source":"ROOT/one/source"},
+            {"id":2,"source":"ROOT/two/source","replica":"ROOT/secondary"}
+        ],
+        "selection":{
+            "sources":"ROOT/one","exclude":["ROOT/one/backup.git"],
+            "mappings":[{"id":2,"source":"ROOT/two/source","destination":"https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}]
+        }
+    }"#.replace("ROOT", root)
+}
+
+test "local planning matches exact paths across directories, redacts data and keeps stores unchanged" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let stores = setup_jobs(root)?
+        std.sys.write_text("$stores/jobs.json", local_policy_fixture(root))?
+        let before = read_state_file("$stores/2/last-verified.json")?
+        let replica = read_state_file("$stores/2/replica.json")?
+        assert run_local_plan(stores) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains(root) && !out.contains("knot1") && !out.contains("did:plc")
+        let plan = std.json.decode<LocalPlan>(out)?
+        assert plan.dry_run && !plan.review && plan.unlisted == 0
+        assert plan.repositories.len() == 2
+        assert plan.repositories[0] == LocalDecision { id: "1", action: .LocalOnly }
+        assert plan.repositories[1] == LocalDecision { id: "2", action: .LocalAndTangled }
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert read_state_file("$stores/2/last-verified.json")? == before
+        assert read_state_file("$stores/2/replica.json")? == replica
+        let lock = batch_lock(stores)?
+        defer std.sys.Fs.close_quiet(move lock)
+        assert run_local_plan(stores) == 4
+    }
+}
+
+test "new sources, absent stores and changed bindings require review without automatic enrollment" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let stores = setup_jobs(root)?
+        std.sys.write_text("$stores/jobs.json", local_policy_fixture(root))?
+        std.sys.Fs.rename("$stores/1", "$root/saved")?
+        std.sys.Fs.rename("$root/one/backup.git", "$root/one/new.git")?
+        std.sys.write_text("$stores/2/source", "$root/other")?
+        assert run_local_plan(stores) == 2
+        let plan = std.json.decode<LocalPlan>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert plan.review && plan.unlisted == 1
+        assert plan.repositories[0].needs_enrollment
+        assert plan.repositories[1].action == .StoreMismatch
+        assert !std.sys.Fs.exists("$stores/1")?
+        assert read_state_file("$stores/2/source")? == "$root/other"
+        std.sys.Fs.rename("$root/two/source", "$root/gone")?
+        let missing = plan_local(stores, local_jobs(stores)?)?
+        assert missing.repositories[1].action == .Unavailable && missing.review
+    }
+}
+
+test "exclusions skip both mapped capture and replication while other local jobs advance" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let stores = setup_jobs(root)?
+        let text = local_policy_fixture(root).replace("backup.git\"", "backup.git\",\"$root/two/source\"")
+        std.sys.write_text("$stores/jobs.json", text)?
+        let before = read_state_file("$stores/2/last-verified.json")?
+        let replica = read_state_file("$root/secondary/confirmed.json")?
+        let _ = local_git(root, "one/source", ["tag", "next"])?
+        std.sys.Fs.rename("$root/two/source", "$root/offline")?
+        let plan = plan_local(stores, local_jobs(stores)?)?
+        assert !plan.review && plan.repositories[1].action == .Excluded
+        assert run_batch(stores, .Capture) == 0
+        let event = std.json.decode<JobEvent>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert event.id == "1" && event.snapshot == 2
+        assert read_state_file("$stores/2/last-verified.json")? == before
+        assert read_state_file("$root/secondary/confirmed.json")? == replica
+        assert verify_local("$stores/2", .Some("$root/secondary"))?.snapshots == 1
+    }
+}
+
+test "local mapping conflicts and unsafe policies stop planning and execution before any capture" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let stores = setup_jobs(root)?
+        let before = read_state_file("$stores/1/last-verified.json")?
+        let text = local_policy_fixture(root)
+        let duplicate = r#"{"id":1,"source":"ROOT/one/source","destination":"https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"},"#.replace("ROOT", root)
+        for bad in [
+            text.replace("\"version\":2", "\"version\":1"),
+            text.replace("\"selection\"", "\"typo\""),
+            text.replace("knot1.tangled.sh", "invalid.example"),
+            text.replace("https://", "https://secret-canary@"),
+            text.replace("two/source\",\"destination", "one/source\",\"destination"),
+            text.replace("two/source\",\"replica", "two/moved\",\"replica"),
+            text.replace("\"mappings\":[", "\"mappings\":[$duplicate"),
+            text.replace("one/backup.git", "one/../other"),
+            text.replace("one/backup.git", "unrelated"),
+            text.replace("\"sources\":\"$root/one\"", "\"sources\":\"$stores\""),
+        ] {
+            std.sys.write_text("$stores/jobs.json", bad)?
+            assert run_local_plan(stores) == 3
+            assert run_batch(stores, .Capture) == 3
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert !errors.contains(root) && !errors.contains("canary") && !errors.contains("did:plc")
+        assert read_state_file("$stores/1/last-verified.json")? == before
+    }
+}

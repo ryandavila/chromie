@@ -1,0 +1,123 @@
+namespace chromie
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct LocalMapping { id: u64, source: str, destination: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct LocalSelection {
+    sources: str,
+    exclude: std.Vec<str>,
+    mappings: std.Vec<LocalMapping>,
+}
+
+// Pin a mapping to both fields. Editing a job must never redirect a mapping.
+fn validate_selection(root: str, jobs: [LocalJob], policy: LocalSelection) fails { BackupError } {
+    let sources = policy.sources
+    if !normalized_root(sources) || !separate_paths(sources, root) { fail .UnsafePath }
+    let registered = std.Map.new<u64, str>()
+    let paths = std.Set.new<str>()
+    for job in jobs {
+        let parent = std.path.parent(job.source) ?? fail .UnsafePath
+        if !separate_paths(sources, job.source) && parent != sources { fail .UnsafePath }
+        if job.replica is .Some(replica) {
+            if !separate_paths(sources, replica) { fail .UnsafePath }
+        }
+        registered.insert(job.id, job.source.clone())
+        paths.insert(job.source.clone())
+    }
+    let excluded = std.Set.new<str>()
+    for path in policy.exclude {
+        if !normalized_root(path) || !excluded.insert(path.clone()) { fail .InvalidStore }
+        if !paths.contains(path) && (std.path.parent(path) ?? fail .UnsafePath) != sources { fail .UnsafePath }
+    }
+    let ids = std.Set.new<u64>()
+    let destinations = std.Set.new<str>()
+    for mapping in policy.mappings {
+        let .Some(source) = registered.get_view(mapping.id) else { fail .InvalidStore }
+        if source != mapping.source || !valid_destination(mapping.destination)
+            || !ids.insert(mapping.id) || !destinations.insert(mapping.destination.clone()) { fail .InvalidStore }
+    }
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "snake_case")
+enum LocalAction { LocalOnly, LocalAndTangled, Excluded, Unavailable, StoreMismatch }
+
+@derive(std.Json, Eq)
+struct LocalDecision { id: str, action: LocalAction, needs_enrollment: bool = false }
+
+@derive(std.Json)
+struct LocalPlan {
+    dry_run: bool = true,
+    review: bool,
+    unlisted: u64,
+    unsupported: u64,
+    symlinks: u64,
+    repositories: std.Vec<LocalDecision>,
+}
+
+// Missing stores need explicit enrollment. An existing but unrecognized
+// store requires investigation, never a fresh binding.
+fn check_binding(store: str, source: str) -> bool needs { std.sys.Fs } fails { BackupError } {
+    checked_path(store)?
+    if marker_kind(store)?.is_none() { return false }
+    private_dir(store)?
+    if read_state_file("$store/source")? != source { fail .InvalidStore }
+    true
+}
+
+fn plan_local(root: str, jobs: LocalJobs) -> LocalPlan
+    needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    let policy = jobs.selection ?? fail .InvalidStore
+    let excluded = excluded_sources(jobs)
+    let LocalInventory { scan, paths } = local_inventory(policy.sources, excluded)?
+    let mapped = std.Set.new<u64>()
+    for mapping in policy.mappings { mapped.insert(mapping.id) }
+    let plan = LocalPlan {
+        review: scan.unsupported > 0 || scan.symlinks > 0,
+        unsupported: scan.unsupported, symlinks: scan.symlinks, unlisted: 0, repositories: [],
+    }
+    for job in jobs.repositories {
+        let id = "${job.id}"
+        if excluded.contains(job.source) {
+            plan.repositories.push(LocalDecision { id, action: .Excluded })
+            continue
+        }
+        // Only explicit jobs outside the primary directory get a separate probe.
+        let found = if (std.path.parent(job.source) ?? fail .UnsafePath) == policy.sources {
+            paths.remove(job.source)
+        } else {
+            (try local_kind(job.source)) is .Ok(.Worktree) | .Ok(.Bare)
+        }
+        if !found {
+            plan.repositories.push(LocalDecision { id, action: .Unavailable })
+            plan.review = true
+            continue
+        }
+        let .Ok(bound) = (try check_binding("$root/$id", job.source)) else {
+            plan.repositories.push(LocalDecision { id, action: .StoreMismatch })
+            plan.review = true
+            continue
+        }
+        let action: LocalAction = if mapped.contains(job.id) { .LocalAndTangled } else { .LocalOnly }
+        plan.repositories.push(LocalDecision { id, action, needs_enrollment: !bound })
+        if !bound { plan.review = true }
+    }
+    plan.unlisted = paths.len()
+    if plan.unlisted > 0 { plan.review = true }
+    plan
+}
+
+fn run_local_plan(root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let lock = try { batch_lock(root)? } catch {
+        error => return backup_failure(error),
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let jobs = local_jobs(root) ?? return fatal("invalid or unreadable local jobs")
+    if jobs.version != 2 { return fatal("local planning requires jobs version 2") }
+    let plan = plan_local(root, jobs) ?? return fatal("cannot plan local sources")
+    if print_line(std.json.encode(plan)) != 0 { return 3 }
+    if plan.review { 2 } else { 0 }
+}

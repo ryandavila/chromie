@@ -1,0 +1,97 @@
+namespace chromie
+
+// Only counts leave the scanner. A path match says nothing about a remote.
+@derive(std.Json, Eq, Copy)
+struct LocalScan {
+    worktrees: u64 = 0,
+    bare: u64 = 0,
+    symlinks: u64 = 0,
+    unsupported: u64 = 0,
+    unlisted: Option<u64>,
+    unmatched: Option<u64>,
+}
+
+fn marker_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { BackupError } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => fail .Storage,
+    }
+}
+
+@derive(Copy)
+enum LocalKind { Other, Worktree, Bare }
+
+// Check markers before invoking Git. A gitfile can point outside the source
+// directory, and Git in an ordinary directory can discover a parent repo.
+fn local_kind(path: str) -> LocalKind needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    if !normalized_root(path) { fail .UnsafePath }
+    checked_path(path)?
+    let bare = match marker_kind("$path/.git")? {
+        .Some(.Dir) => false,
+        .Some(_) => fail .Source,
+        .None => {
+            if marker_kind("$path/HEAD")?.is_none() { return .Other }
+            true
+        },
+    }
+    let dir = if bare { path.clone() } else { "$path/.git" }
+    if marker_kind("$dir/HEAD")? != .Some(.File) || marker_kind("$dir/objects")? != .Some(.Dir)
+        || marker_kind("$dir/refs")? != .Some(.Dir) { fail .Source }
+    let _ = repo_format(path, bare)?
+    let head = git_text(path, ["symbolic-ref", "HEAD"])?.trim()
+    if !head.starts_with("refs/heads/") { fail .Source }
+    if bare { .Bare } else { .Worktree }
+}
+
+// Retain exact paths in memory for selection. Only LocalScan is serializable.
+struct LocalInventory { scan: LocalScan, paths: std.Set<str> }
+
+fn local_inventory(sources: str, exclude: std.Set<str>) -> LocalInventory
+    needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    checked_path(sources)?
+    if !normalized_root(sources) || marker_kind("$sources/.git")?.is_some() { fail .UnsafePath }
+    let listing = std.sys.Fs.list_lossless(sources) ?? fail .Storage
+    let scan = LocalScan { unlisted: .None, unmatched: .None, unsupported: listing.invalid.len() }
+    let paths = std.Set.new<str>()
+    for entry in listing.entries {
+        let path = "$sources/${entry.name}"
+        if exclude.contains(path) { continue }
+        if entry.kind == .Symlink { scan.symlinks += 1; continue }
+        if entry.kind != .Dir { continue }
+        match (try local_kind(path)) {
+            .Ok(.Worktree) => scan.worktrees += 1,
+            .Ok(.Bare) => scan.bare += 1,
+            .Ok(.Other) => continue,
+            .Err(_) => { scan.unsupported += 1; continue },
+        }
+        paths.insert(path)
+    }
+    LocalInventory { scan, paths }
+}
+
+fn scan_local(sources: str, jobs: Option<LocalJobs>) -> LocalScan
+    needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    let LocalInventory { scan, paths } = local_inventory(sources, std.Set.new<str>())?
+    if jobs is .Some(list) {
+        let matched: u64 = 0
+        for job in list.repositories {
+            if paths.remove(job.source) { matched += 1 }
+        }
+        scan.unlisted = .Some(paths.len())
+        scan.unmatched = .Some(list.repositories.len() - matched)
+    }
+    scan
+}
+
+fn run_scan(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let jobs: Option<LocalJobs> = if args.len == 3 {
+        let root = args[2]
+        if !separate_paths(args[1], root) || (try checked_path(root)).is_err()
+            || (try private_dir(root)).is_err() { return backup_failure(.UnsafePath) }
+        .Some(local_jobs(root) ?? return fatal("invalid or unreadable local jobs"))
+    } else { .None }
+    let scan = scan_local(args[1], jobs) ?? return fatal("cannot scan local source directory")
+    if print_line(std.json.encode(scan)) != 0 { return 3 }
+    if scan.unsupported > 0 || scan.symlinks > 0 || (scan.unlisted ?? 0) > 0
+        || (scan.unmatched ?? 0) > 0 { 2 } else { 0 }
+}

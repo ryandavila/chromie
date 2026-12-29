@@ -1,7 +1,7 @@
 # Chromie design
 
-Local snapshot capture, replication, recovery, configuration validation
-and planning are implemented. GitHub discovery has synthetic coverage only.
+The homelab's existing Git repositories are the source of truth. Discovery,
+snapshot capture, replication between local stores and recovery work offline.
 All provider writes remain disabled.
 
 ## What survives a bad sync?
@@ -13,13 +13,11 @@ verified observation locally. Advance a separate set of convenient restore
 refs conservatively. Replicate only those refs to Tangled.
 
 ```text
-Linux/macOS developers → GitHub
-                            ↓ authenticated inventory and read-only fetch
-                  Chromie on one Linux host
-                            ↓
-              persistent bare Git store per GitHub ID
-                  ├── historical snapshots and manifests
-                  └── accepted branches and tags → private Tangled repository
+Existing working copies and bare repositories on the homelab
+    ↓ local branches and tags
+Chromie → private bare store per local job ID
+              ├── historical snapshots and manifests
+              └── accepted branches and tags → mapped private Tangled repo (planned)
 ```
 
 Scope is complete Git objects reachable from observed branches and tags,
@@ -35,7 +33,40 @@ on this as the sole backup, arrange independently administered, versioned or
 offline storage of consistent bare repositories and manifests. Test restoring
 it without the service account. Never give Chromie permission to expire it.
 
-## Inventory and policy
+## Local discovery and selection
+
+The [scanner](scan.blood) looks one level below a trusted source directory.
+It skips symlinks, rejects gitfiles and checks repository layout, object
+format and symbolic HEAD. It counts filenames Blood cannot represent as
+UTF-8. This inventory does not read a remote or run a full integrity scan.
+With a job list, compare canonical source paths exactly. A rename leaves
+the previous job unmatched and the new path unlisted.
+
+The [local planner](local_plan.blood) uses [version 2 jobs](examples/local-jobs.json)
+under the same directory lock as the [local runner](#local-batch-execution).
+The primary directory must be separate from stores and replicas. Each job
+is an immediate child or a separate explicit path. An exclusion must match
+an immediate child path or a listed job. Exclusions take precedence before
+probing a source. The raw `scan-local` comparison remains a one-directory
+inventory independent of policy.
+
+Local IDs are operator-assigned. Each mapping pins the local ID, exact source
+path and repository DID URL. Validate the entire configuration before any
+job runs. Reject duplicate mappings, reused destinations and mismatched
+ID/path pairs, even for excluded jobs. A plan checks existing store bindings
+and flags missing stores for enrollment. It cannot detect a different
+repository installed at the same path. Use `verify-local` for integrity.
+
+Keep working copies current independently. Chromie never pulls changes
+from their upstreams or promotes remote-tracking refs. Never infer a
+destination from a folder name or Git remote. The `local_and_tangled`
+decision records intent only. Require independent verification of destination
+identity and privacy before any push. Local replicas remain separate.
+
+## Optional GitHub inventory and policy
+
+The following workflow applies only to the separate GitHub commands. It
+is outside the local scan and scheduled local job path.
 
 1. Take one nonblocking exclusive lock on a stable file in the private state
    directory for the entire run, including manual runs. Confirm the expected
