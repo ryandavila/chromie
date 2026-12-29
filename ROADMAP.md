@@ -33,6 +33,10 @@ Use synthetic data and disposable local repositories for development.
   the Git token lifetime requested by CLI 0.1.0. The same OAuth session
   may have remained valid throughout. An accelerated loopback drill stopped
   when the synthetic helper lost access.
+- **Object format probe implemented.** The operator script accepts
+  `--format`. A loopback Git HTTP drill with synthetic credentials
+  distinguished empty and populated SHA-1 and SHA-256 repositories and
+  refused rejected credentials. Live compatibility remains unverified.
 - **Offline manifest check implemented.** [Synthetic tests](tests/tangled/manifest_tests.blood)
   cover the owner pin, changed identity, missing or public visibility,
   duplicate fields, excluded jobs, redaction and lock contention.

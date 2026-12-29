@@ -4,9 +4,9 @@ set -euo pipefail
 umask 077
 ulimit -c 0
 export PATH=/usr/bin:/bin LC_ALL=C
-if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && $2 != --repeat ) ||
+if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && $2 != --repeat && $2 != --format ) ||
       ! $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]+$ ]]; then
-    echo 'Usage: bash scripts/check-tangled-read.sh HANDLE [--repeat]' >&2
+    echo 'Usage: bash scripts/check-tangled-read.sh HANDLE [--repeat | --format]' >&2
     exit 3
 fi
 read -rsp 'Repository DID (did:plc:...): ' did
@@ -31,7 +31,23 @@ origin=https://knot1.tangled.sh
 probe() {
     timeout -k 3 40 git -c core.hooksPath=/dev/null -c credential.helper= \
         -c http.followRedirects=false -c http.sslVerify=true -c http.proxy= \
-        "$@" ls-remote --refs -- "$origin/$did" </dev/null >/dev/null 2>&1
+        "$@" 2>/dev/null
+}
+list_refs() {
+    probe "$@" ls-remote --refs -- "$origin/$did" </dev/null >/dev/null
+}
+# Ask the Git HTTPS helper for its parsed listing metadata. Protocol v0
+# includes capabilities even for an empty repository. Never print the refs.
+read_format() {
+    local reply
+    reply=$(printf "capabilities\noption object-format true\nlist\n\n" |
+        probe "$@" -c protocol.version=0 remote-https probe "$origin/$did" |
+        grep -a "^:object-format " | head -c 80) || return 1
+    case "$reply" in
+        ":object-format sha1") echo sha1 ;;
+        ":object-format sha256") echo sha256 ;;
+        *) return 1 ;;
+    esac
 }
 # Record only the credential protocol operations. Git owns the credential pipe.
 helper="!f() {
@@ -53,15 +69,21 @@ check_once() (
         echo bare_init_failed
         exit 3
     }
-    if probe; then
+    if list_refs; then
         echo anonymous_readable
         exit 2
     fi
-    if probe -c "credential.$origin.helper=$helper"; then
-        if [[ -f requested && -f accepted ]]; then
-            echo authenticated_read
-            exit 0
-        fi
+    auth=(-c "credential.$origin.helper=$helper")
+    result=""
+    if [[ $mode == --format ]]; then
+        if format=$(read_format "${auth[@]}"); then result="object_format=$format"; fi
+    elif list_refs "${auth[@]}"; then
+        result=authenticated_read
+    fi
+    if [[ -n $result && -f requested && -f accepted ]]; then
+        echo "$result"
+        exit 0
+    elif [[ -n $result || -f accepted ]]; then
         echo inconclusive
     elif [[ -f requested ]]; then
         echo helper_read_failed

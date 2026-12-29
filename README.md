@@ -105,7 +105,15 @@ credentials are printed. No persistent Git settings are changed.
 | `anonymous_readable` | Stop and check visibility. No helper was used. |
 | `no_credential_request` | Git failed before invoking the helper. Check connectivity and the target. |
 | `helper_read_failed` | Git requested credentials but the read failed. Check login, access and the target. |
-| `inconclusive` | The read succeeded without a confirmed credential exchange. |
+| `inconclusive` | Could not confirm both the credential exchange and the requested result. |
+
+To compare object formats before an initial push, run
+`bash scripts/check-tangled-read.sh HANDLE --format`. The authenticated
+[Git helper listing](https://git-scm.com/docs/gitremote-helpers) reports
+`object_format=sha1` or `object_format=sha256` even for an empty repository.
+Compare with `git rev-parse --show-object-format` in the local repository.
+Stop if the formats differ or the check fails. A match says nothing about
+private visibility or write permission. The check never pushes.
 
 To check repeated access, run `bash scripts/check-tangled-read.sh HANDLE --repeat`.
 After the first authenticated read, the script waits five minutes, then
