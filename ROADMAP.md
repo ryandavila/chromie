@@ -29,7 +29,7 @@ budget.
 ## 1. Blood 0.0.25 feasibility — complete for offline development
 
 **Decision.** Continue with pinned Blood and native Git. Proceed to the
-offline planner using the [version 1 schema](DESIGN.md#version-1-configuration).
+offline planner using the [version 1 schema](DESIGN.md#provider-configuration).
 Keep provider access disabled. Recheck these probes before toolchain upgrades.
 
 | Area | Linux result | Evidence and limits |
@@ -49,7 +49,8 @@ OpenSSL server over a private Unix socket. It rejected an untrusted
 certificate and a trusted certificate for the wrong hostname (both exit 60).
 It returned HTTP 200 for the matching hostname with explicit trust.
 This tested [curl certificate checks](https://curl.se/docs/sslcerts.html)
-in isolation. The deployment trust store and live providers remain unverified.
+in isolation. On Ubuntu 24.04, curl 8.5.0 also passed these checks and
+used the system trust store for the GitHub discovery drill.
 
 ## 2. Offline inventory and planning — complete
 
@@ -59,6 +60,12 @@ The CLI emits a deterministic redacted plan without touching backup storage.
 Two overlapping native invocations with the same config and 6,000 synthetic
 records produced one lock winner. This lock covers that configuration inode
 only. Use a stable storage lock before introducing backup writes.
+
+The [version 2 planner](examples/selective.json) selects local backup by
+default, including new repositories. An exact mapping opts a selected
+repository into Tangled replication. Exclusions skip both copies. Offline
+fixtures cover both config versions and scripted GitHub pages. Execution
+still requires the provider fetch and replication milestones.
 
 ## 3. Local backup and restore — complete for disposable local sources
 
@@ -81,10 +88,16 @@ with both source and primary offline. Only the accepted map is replicated.
 
 ## 5. Provider validation under separate authorization
 
-`plan-github` is ready for controlled read-only validation. The
-[synthetic tests](github_tests.blood) cover authenticated identity,
+The [synthetic tests](github_tests.blood) cover authenticated identity,
 multi-relation pagination, interrupted discovery, unsafe credential input,
-strict response decoding and a loopback curl exchange. No live checks yet.
+strict response decoding and a loopback curl exchange.
+
+In a live check, `plan-github` verified the owner but initially saw only
+public repositories. After the token's repository access changed, discovery
+included private repositories too. With empty mappings, both runs returned
+only unmapped IDs, exit 2 and empty stderr. A temporary build with smaller
+pages followed GitHub's Link headers and reproduced each redacted plan byte
+for byte. Matching results with the same token cannot establish completeness.
 
 In a manual TLS drill, the Blood adapter rejected both certificate failures
 above and decoded a trusted synthetic response. A disposable build pointed

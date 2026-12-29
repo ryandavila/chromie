@@ -31,6 +31,14 @@ test "GitHub discovery checks identity and feeds every page to the redacted plan
     }
 }
 
+test "version 2 discovery selects Tangled only for the exact mapped identity" {
+    provide { Pages } {
+        let config = decode_config(selective_config())?
+        let plan = discover(config)?
+        assert std.json.encode(plan) == r#"{"dry_run":true,"review":false,"repositories":[{"id":"2","action":"local_only"},{"id":"9007199254740993","action":"local_and_tangled"}]}"#
+    }
+}
+
 layer InterruptedPages: GitHub needs { GitHub } {
     fn request(endpoint: Endpoint) -> ApiResponse fails { DiscoveryError } {
         if endpoint == (.Repositories { page: 2 }) { fail .RateLimit }

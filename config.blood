@@ -103,7 +103,7 @@ fn decode_config(text: str) -> Config fails { ConfigError } {
     let config = try { std.json.decode<Config>(text)? } catch {
         std.json.Bad { .. } => fail .InvalidJson,
     }
-    if config.version != 1 { fail .UnsupportedVersion }
+    if config.version != 1 && config.version != 2 { fail .UnsupportedVersion }
     // Only omission means all repositories. Explicit null must not widen scope.
     if config.include.is_none() {
         let field = try { std.json.Cursor.new(text).get_field("include")? } catch {

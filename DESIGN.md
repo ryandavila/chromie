@@ -80,12 +80,10 @@ is outside the local scan and scheduled local job path.
    expected HTTPS API origin. Check owner and ID, deduplicate and reject
    conflicting entries. Incomplete discovery stops the run without mutations.
    A complete response still only covers repositories visible to the token.
-4. Match exact full names. Exclusion wins. Omitted include selects all owned
-   repositories, an empty list selects none and explicit null is invalid.
-   Report newly visible, unmapped repositories for review even outside the
-   allowlist unless excluded.
-   Skip unmapped entries. Flag missing configured sources, renames, transfers
-   and name reuse. Never rebind IDs, infer deletion or remove stored data.
+4. Apply the [configured selection rules](#provider-configuration). Version 2
+   defaults to local coverage of newly visible owned repositories. Only
+   explicit mappings can select Tangled. Flag missing mapped sources, renames,
+   transfers and name reuse. Never rebind IDs, infer deletion or remove stored data.
 5. Reject duplicate destinations, unexpected hosts, credentials in URLs,
    redirects and unsafe paths. Bind each ID to its original destination in
    state. Require review for changes. Verify destination identity, privacy
@@ -99,25 +97,29 @@ It must leave backups, checkpoints and remotes unchanged, skip Discord and
 report unknown checks honestly. A credential helper may renew its own session.
 Use fixtures for offline work.
 
-### Version 1 configuration
+### Provider configuration
 
-The [decoder](config.blood) validates the [example configuration](examples/config.json)
-for both offline commands. Unknown or duplicate fields at either level are
-invalid. Only `include` may be omitted.
+The [decoder](config.blood) accepts the same fields for [version 1](examples/config.json)
+and [version 2](examples/selective.json). Both planners use the same rules.
+Unknown or duplicate fields at either level are invalid. Only `include` may
+be omitted. Omission selects all visible owned repositories, an empty array
+selects none and explicit null is invalid.
 
 | Field | Value |
 | --- | --- |
-| `version` | Integer `1` |
+| `version` | Integer `1` for mapping review or `2` for local backup by default |
 | `owner` | One personal GitHub login |
 | `storage_root` | Normalized absolute Linux path other than `/`, without control characters |
 | `include` | Optional array of exact `owner/name` strings |
-| `exclude` | Array of exact `owner/name` strings, possibly empty |
+| `exclude` | Array of `owner/name` strings, possibly empty. Version 1 matches exactly. Version 2 ignores ASCII case. |
 | `mappings` | Array of objects with `id`, `full_name` and `destination` |
 
 Use a positive JSON integer for the GitHub repository ID and decode it
 directly to `u64`. Keep IDs, full names and destinations unique. Require the
 configured owner in every name. Reject case-only duplicates within a rule
-list or the mapping list. If both rule lists contain the same name, exclude it.
+list or the mapping list. Exclusion takes precedence over inclusion and
+mapping. Rules match names, so revisit them after a rename. Only mappings
+pin a stable repository ID.
 
 For this draft, destinations must use `https://knot1.tangled.sh/` followed by
 a [PLC identifier](https://web.plc.directory/spec/did-plc). A valid string
@@ -146,12 +148,20 @@ repositories follow the same rules. Deduplicate repeated records with equal
 decoded fields. Reject conflicting IDs or case-insensitive name collisions
 before emitting a plan.
 
-Exclusion wins. A new ID using a configured name gets `name_reused`, and a
-known ID with a changed name gets `renamed`. Neither inherits a destination.
-Absent configured IDs get `missing`. Unmapped repositories get `unmapped`
-even outside the include list. These four decisions trigger review. An
-unchanged mapping gets `would_backup` if selected or `not_included` otherwise.
-An owner mismatch invalidates the entire input.
+After exclusions, a new ID using a mapped name gets `name_reused`, a mapped
+ID with a changed name gets `renamed` and an absent mapped ID gets `missing`.
+These require review even outside the allowlist. None falls back to local
+selection or inherits a destination. An owner mismatch invalidates the input.
+
+| Remaining case | Version 1 | Version 2 |
+| --- | --- | --- |
+| Selected, exact ID and name mapping | `would_backup` | `local_and_tangled` |
+| Selected, no mapping | `unmapped` (review) | `local_only` |
+| Outside allowlist, exact mapping | `not_included` | `not_included` |
+| Outside allowlist, no mapping | `unmapped` (review) | `not_included` |
+
+Selection expresses intent only. Provider fetch and publication are disabled.
+The local batch runner still requires manual enrollment.
 
 ## Credentials and transport
 
@@ -199,8 +209,9 @@ first. Stop at 100 pages of 100 repositories. Bound each request to 15
 seconds in curl and 17 seconds in Blood. Reject invalid UTF-8, bodies over
 4 MiB and curl status plus header JSON over 64 KiB. Discard the whole
 inventory on error. Pagination cannot guarantee a consistent point in
-time across concurrent renames and transfers. Repeat certificate checks on
-the deployment host and verify real Link headers before production.
+time across concurrent renames and transfers. The deployment host passed
+local certificate checks and followed GitHub's live Link headers. Compare
+the resulting inventory against independently recorded IDs to check coverage.
 A Discord webhook needs a separate design for keeping its entire URL private.
 
 ## Local implementation
@@ -450,8 +461,6 @@ resuming development. Never push a restoration automatically.
 
 ## Decisions for review
 
-- Should new, unmapped repositories get local-only protection immediately?
-  The proposal waits for explicit enrollment to avoid copying unintended data.
 - Should inventory cover every personal repository, including future private
   ones, or only repositories granted individually? The former needs broader
   metadata access. Fetch access can remain narrower.

@@ -14,6 +14,20 @@ fn sample_config() -> str {
     }"#
 }
 
+fn selective_config() -> str {
+    sample_config().replace(r#""version": 1"#, r#""version": 2"#)
+}
+
+test "selective config preserves the pin and rejects ambiguous selection and unsafe destinations" {
+    let text = selective_config()
+    let config = decode_config(text)?
+    assert config.version == 2 && config.include.is_none()
+    assert decode_config(std.json.encode(config))? == config
+    let ambiguous = text.replace(r#""exclude": []"#, r#""include": null, "exclude": []"#)
+    assert (try decode_config(ambiguous)).err() == .Some(ConfigError.InvalidInclude)
+    assert (try decode_config(text.replace("https:", "http:"))).err() == .Some(ConfigError.InvalidDestination)
+}
+
 test "config round trip preserves large IDs and omitted include" {
     let config = decode_config(sample_config())?
     assert config.mappings[0].id == 9007199254740993
@@ -47,7 +61,7 @@ test "config rejects malformed, missing, duplicate and unknown fields" {
         let result = try decode_config(invalid)
         assert result.err() == .Some(ConfigError.InvalidJson)
     }
-    let unsupported = try decode_config(text.replace(r#""version": 1"#, r#""version": 2"#))
+    let unsupported = try decode_config(text.replace(r#""version": 1"#, r#""version": 3"#))
     assert unsupported.err() == .Some(ConfigError.UnsupportedVersion)
 }
 

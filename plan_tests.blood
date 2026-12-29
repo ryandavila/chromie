@@ -37,6 +37,50 @@ test "plan respects exclusion, empty includes and unmapped coverage gaps" {
     assert !build_plan(config, outside)?.review
 }
 
+test "version 2 defaults new public and private repositories to local backup" {
+    let config = decode_config(r#"{"version":2,"owner":"fixture","storage_root":"/srv/stores","exclude":[],"mappings":[]}"#)?
+    let other = r#"{"id":2,"full_name":"fixture/new","private":false}"#
+    let input = one_page("[${mapped_record()},$other]")
+    let plan = build_plan(config, input)?
+    assert std.json.encode(plan) == r#"{"dry_run":true,"review":false,"repositories":[{"id":"2","action":"local_only"},{"id":"9007199254740993","action":"local_only"}]}"#
+    config.include = .Some(["fixture/new"])
+    let limited = build_plan(config, input)?
+    assert limited.repositories[0].action == .LocalOnly
+    assert limited.repositories[1].action == .NotIncluded
+}
+
+test "version 2 excludes before selecting either copy and respects an empty allowlist" {
+    let config = decode_config(selective_config())?
+    let other = r#"{"id":2,"full_name":"fixture/new","private":true}"#
+    let input = one_page("[${mapped_record()},$other]")
+    config.include = .Some([])
+    let none = build_plan(config, input)?
+    assert !none.review
+    for decision in none.repositories { assert decision.action == .NotIncluded }
+    config.include = .Some(["fixture/example", "fixture/new"])
+    config.exclude = ["fixture/Example", "fixture/new"]
+    let excluded = build_plan(config, input)?
+    assert !excluded.review
+    for decision in excluded.repositories { assert decision.action == .Excluded }
+    assert !build_plan(config, one_page("[]"))?.review
+}
+
+test "version 2 never falls back to local selection for a changed mapping" {
+    let config = decode_config(selective_config())?
+    let record = mapped_record()
+    let renamed = record.replace("example", "changed")
+    let reused = record.replace("9007199254740993", "9").replace("example", "EXAMPLE")
+    let conflict = build_plan(config, one_page("[$renamed,$reused]"))?
+    assert conflict.review
+    assert conflict.repositories[0].action == .NameReused
+    assert conflict.repositories[1].action == .Renamed
+    config.include = .Some([])
+    let missing = build_plan(config, one_page("[$reused]"))?
+    assert missing.review
+    assert missing.repositories[0].action == .NameReused
+    assert missing.repositories[1].action == .Missing
+}
+
 test "plan never rebinds a renamed or missing mapping by name" {
     let config = decode_config(sample_config())?
     let record = mapped_record()

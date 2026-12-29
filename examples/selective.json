@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "owner": "fixture",
+  "storage_root": "/srv/chromie",
+  "exclude": ["fixture/scratch"],
+  "mappings": [
+    {
+      "id": 42,
+      "full_name": "fixture/project",
+      "destination": "https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ]
+}

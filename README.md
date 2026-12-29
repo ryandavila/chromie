@@ -232,30 +232,46 @@ No unit is enabled. Reboot recovery requires a separate test.
 
 ## Try an optional GitHub inventory plan
 
-After building the binary, run the included synthetic example.
+After building the binary, try the [version 2 policy](examples/selective.json)
+against the synthetic inventory.
 
 ```sh
-./chromie check-config examples/config.json
-./chromie plan examples/config.json examples/inventory.json
+./chromie check-config examples/selective.json
+./chromie plan examples/selective.json examples/inventory.json
 ```
 
-The second command intentionally exits **2**. Repository 42 has a matching
-ID and name (`would_backup`), 51 is `excluded`, and 87 is `unmapped` and
-needs review. The plan prints one JSON object sorted by numeric ID. IDs are
-decimal strings so consumers can preserve their full precision. Names, paths
-and destinations stay out of the output. Treat IDs as private metadata.
+Both commands exit 0. The plan shows all three policies.
+
+| ID | Action | Reason |
+| --- | --- | --- |
+| 42 | `local_and_tangled` | An explicit mapping matches the ID and exact name. |
+| 51 | `excluded` | The exclusion skips both copies. |
+| 87 | `local_only` | A newly discovered project defaults to local backup. |
+
+For local-only coverage of every visible owned repository, use version 2,
+omit `include` and set both `exclude` and `mappings` to empty arrays. To
+limit coverage, list full names in `include`. An empty `include` selects
+nothing. Exclusions always win. Review any existing rules before switching
+versions because the default for unmapped repositories changes.
+
+These are dry-run decisions. Neither planner fetches Git objects, enrolls
+local jobs or writes to Tangled. The plan prints one JSON object sorted by
+numeric ID. IDs are decimal strings so consumers can preserve their full
+precision. Names, paths and destinations stay out of the output. Treat IDs
+as private metadata.
 
 | Exit | Meaning for offline commands |
 | --- | --- |
 | 0 | Configuration valid or plan needs no review |
-| 2 | Review an unmapped, missing, renamed or reused repository name |
+| 2 | Review a missing or renamed mapping, reused name or version 1 unmapped repository |
 | 3 | Invalid arguments, input or output failure. Discard any output |
 | 4 | Another process holds the configuration lock |
 
-Use [the version 1 schema](DESIGN.md#version-1-configuration) and
-[example inventory](examples/inventory.json). Only use synthetic data in
-this checkout. The inventory is a synthetic export of a discovery
-result. A plan cannot verify source availability or destination privacy.
+The [version 1 example](examples/config.json) keeps the original behavior.
+Running `./chromie plan examples/config.json examples/inventory.json` exits
+2 with `would_backup`, `excluded` and `unmapped` respectively.
+See the [configuration schema](DESIGN.md#provider-configuration). Only use
+synthetic data in this checkout. A plan cannot verify destination privacy.
 
 ## GitHub discovery preview
 
@@ -264,6 +280,9 @@ read-only check. It uses the same plan format and exit codes as `plan`.
 Keep both files outside the checkout in a trusted directory. Use a regular
 mode 0600 file containing only a fine-grained token with read-only metadata
 access, optionally followed by one newline. Never pass the token itself.
+For a version 1 discovery check, set `include`, `exclude` and `mappings` to
+empty arrays. Every visible owned repository then appears as `unmapped`.
+Exit 2 is expected for a nonempty inventory. No repository content is fetched.
 Compare the result to an independent inventory before trusting coverage.
 Repositories hidden from the token can be absent even on success.
 

@@ -64,7 +64,11 @@ fn inventory_records(owner: str, inventory: Inventory) -> std.Map<u64, Repositor
 
 @derive(std.Json, Eq, Copy)
 @std.Json(rename_all: "snake_case")
-enum Action { WouldBackup, Excluded, NotIncluded, Unmapped, Missing, Renamed, NameReused }
+enum Action {
+    WouldBackup, Unmapped,
+    LocalOnly, LocalAndTangled,
+    Excluded, NotIncluded, Missing, Renamed, NameReused,
+}
 
 // Keep private input types out of the printable plan. Decimal strings
 // preserve large IDs even for consumers that parse JSON numbers as doubles.
@@ -78,15 +82,28 @@ struct Plan {
     repositories: std.Vec<Decision>,
 }
 
-fn decide(config: Config, name: str, expected: Option<str>, reused: bool) -> Action {
-    if config.exclude.contains(name) { return .Excluded }
-    if reused { return .NameReused }
-    let .Some(original) = expected else { return .Unmapped }
-    if name != original { return .Renamed }
-    if config.include is .Some(names) {
-        if !names.contains(name) { return .NotIncluded }
+fn is_excluded(config: Config, name: str) -> bool {
+    if config.version == 1 { return config.exclude.contains(name) }
+    // A case-only change must not bring an excluded project into automatic capture.
+    for rule in config.exclude {
+        if std.text.eq_ignore_ascii_case(rule, name) { return true }
     }
-    .WouldBackup
+    false
+}
+
+fn decide(config: Config, name: str, expected: Option<str>, reused: bool) -> Action {
+    if is_excluded(config, name) { return .Excluded }
+    if reused { return .NameReused }
+    let selected = if config.include is .Some(names) { names.contains(name) } else { true }
+    // Only the exact identity of an explicit mapping may select a second copy.
+    match expected {
+        .Some(original) if original != name => .Renamed,
+        .None if config.version == 1 => .Unmapped,
+        _ if !selected => .NotIncluded,
+        .Some(_) if config.version == 1 => .WouldBackup,
+        .Some(_) => .LocalAndTangled,
+        .None => .LocalOnly,
+    }
 }
 
 fn build_plan(config: Config, text: str) -> Plan fails { InventoryError } {
@@ -113,10 +130,10 @@ fn plan_inventory(config: Config, inventory: Inventory) -> Plan fails { Inventor
             decide(config, repo.full_name, expected.lookup(id), reused)
         } else {
             let name = expected.get(id) ?? fail .InvalidRecord
-            if config.exclude.contains(name) { .Excluded } else { .Missing }
+            if is_excluded(config, name) { .Excluded } else { .Missing }
         }
         match action {
-            .WouldBackup | .Excluded | .NotIncluded => (),
+            .WouldBackup | .LocalOnly | .LocalAndTangled | .Excluded | .NotIncluded => (),
             .Unmapped | .Missing | .Renamed | .NameReused => plan.review = true,
         }
         plan.repositories.push(Decision { id: "$id", action })
