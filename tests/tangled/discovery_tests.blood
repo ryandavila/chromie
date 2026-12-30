@@ -1,0 +1,85 @@
+namespace chromie
+
+fn space_page() -> str {
+    r#"{"spaces":[{"uri":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa","rev":"3mlqjxwobfk2x"}],
+        "cursor":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}"#
+}
+
+fn second_space() -> str {
+    r#"{"spaces":[{"uri":"did:plc:cccccccccccccccccccccccc"}]}"#
+}
+
+layer KnotPages(first: str, second: str, record: str): TangledDiscovery {
+    fn spaces(cursor: Option<str>) -> str fails { TangledDiscoveryError } {
+        if cursor.is_none() { return first.clone() }
+        if cursor != .Some("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa") || second.is_empty() { fail .Access }
+        second.clone()
+    }
+
+    fn manifest(did: str) -> str fails { TangledDiscoveryError } {
+        if did == "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" { return manifest_fixture() }
+        if did != "did:plc:cccccccccccccccccccccccc" || record.is_empty() { fail .Access }
+        record.clone()
+    }
+}
+
+fn second_manifest() -> str {
+    manifest_fixture().replace("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "did:plc:cccccccccccccccccccccccc")
+        .replace("alpha", "Beta")
+}
+
+test "private discovery checks both owners and follows the knot cursor across pages" {
+    let owner = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+    provide { KnotPages(space_page(), second_space(), second_manifest()) } {
+        let candidates = tangled_candidates("fixture", owner)?
+        assert candidate_did(candidates, "fixture/alpha") == .Some("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")
+        assert candidate_did(candidates, "fixture/beta") == .Some("did:plc:cccccccccccccccccccccccc")
+        assert candidate_did(candidates, "other/alpha").is_none()
+        assert candidate_did(candidates, "fixture/unknown").is_none()
+        assert candidate_did(candidates, "fixture/../alpha").is_none()
+        assert (try tangled_candidates("fixture", "a-handle.example")).is_err()
+    }
+    let shared = second_manifest().replace("plc:bbbb", "plc:dddd")
+    provide { KnotPages(space_page(), second_space(), shared) } {
+        let candidates = tangled_candidates("fixture", owner)?
+        assert candidates.by_slug.len() == 1
+        assert candidate_did(candidates, "fixture/beta").is_none()
+    }
+    provide { KnotPages(r#"{"spaces":[]}"#, "", "") } {
+        assert tangled_candidates("fixture", owner)?.by_slug.is_empty()
+    }
+}
+
+test "incomplete, redirected or ambiguous discoveries never return partial suggestions" {
+    let owner = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+    for bad in [
+        "", "{}", second_manifest().replace("private", "public"),
+        second_manifest().replace("visibility", "unspecified"),
+        second_manifest().replace("plc:cccc", "plc:dddd"),
+        second_manifest().replace("Beta", "ALPHA"),
+    ] {
+        provide { KnotPages(space_page(), second_space(), bad) } {
+            assert (try tangled_candidates("fixture", owner)).is_err()
+        }
+    }
+    for bad in ["", "{}", space_page(), r#"{"spaces":[]}"#] {
+        provide { KnotPages(space_page(), bad, second_manifest()) } {
+            assert (try tangled_candidates("fixture", owner)).is_err()
+        }
+    }
+}
+
+test "space pages reject invalid identifiers, malformed cursors and indexer records" {
+    for bad in [
+        r#"{"spaces":[{"uri":"https://untrusted.invalid"}]}"#,
+        r#"{"spaces":[],"cursor":null}"#, r#"{"spaces":[],"cursor":"x"}"#,
+        r#"{"spaces":[],"spaces":[]}"#, r#"{"spaces":[],"version":1}"#,
+        r#"{"spaces":[{"uri":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa","leaseSeconds":60}]}"#,
+        r#"{"spaces":[{"uri":"did:plc:cccccccccccccccccccccccc"},{"uri":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}]}"#,
+        space_page().replace("cursor\":\"did:plc:aaaa", "cursor\":\"did:plc:dddd"),
+    ] {
+        provide { KnotPages(bad, second_space(), second_manifest()) } {
+            assert (try space_dids()).is_err()
+        }
+    }
+}

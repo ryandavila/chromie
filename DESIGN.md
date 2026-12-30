@@ -89,6 +89,35 @@ Git's `branch.main.pushRemote` selects `both` while `branch.main.remote`
 stays on `origin`. The two pushes are independent. Removing a mapping
 from JSON does not revoke an installed route. Remove its local include.
 
+### Private Tangled discovery experiment
+
+The [offline probe](tests/tangled/discovery_probe.blood) models the reads
+needed to rebuild suggestions on another machine. The Tangled web client
+stores [private name declarations](https://tangled.org/tangled.org/core/blob/ecd3fb6347204ac0877ee3e128e63a0600aad2d6/web/src/lib/api/declaration.ts)
+in Pocket. A scan of public owner records can miss them.
+
+1. Start with a trusted GitHub owner, authenticated Tangled account DID
+   and pinned knot. Page through [`org.tangled.space.listSpaces`](https://tangled.org/docs/api/knot/#orgtangledspacelistspaces)
+   on that knot. The [knot implementation](https://tangled.org/tangled.org/core/blob/ecd3fb6347204ac0877ee3e128e63a0600aad2d6/knot2/crates/knot-xrpc/src/space.rs)
+   returns sorted DIDs and uses the last DID as the cursor. A missing
+   result never justifies removing or replacing an existing mapping.
+2. Membership includes collaborators. For each DID, read
+   `org.tangled.repo.manifest/self` via `com.atproto.repo.getRecord`.
+   Require the matching repository DID, explicit private visibility and
+   the authenticated owner. Discard partial results on any failed read.
+3. Compare unique lowercase names within the selected accounts. Treat a
+   match as a suggestion only. Require explicit confirmation of the DID,
+   then recheck privacy, Git routes, object format and ancestry before setup.
+
+The [CLI's published OAuth scopes](https://tangled.org/oauth-cli-client-metadata.json)
+include both reads. The [web client](https://tangled.org/tangled.org/core/blob/ecd3fb6347204ac0877ee3e128e63a0600aad2d6/web/src/lib/api/leases.ts)
+requests service authorization for the specific knot and method. CLI
+0.1.0's [`util api`](https://tangled.org/tangled.org/core/blob/cli-v0.1.0/cli/src/commands/api.rs)
+sends a plain HTTP request even with a selected account. A loopback check
+with a synthetic account confirmed both requests lacked authorization.
+Keep the experiment offline until the CLI can perform the authenticated
+reads itself. Never extract session state or reuse Git credentials for XRPC.
+
 ## Optional GitHub inventory and policy
 
 The following workflow applies only to the separate GitHub commands. It

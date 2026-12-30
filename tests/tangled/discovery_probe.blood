@@ -1,0 +1,72 @@
+namespace chromie
+
+@derive(Eq, Copy)
+enum TangledDiscoveryError { Access, Identity, Response, Pagination, Limit, Ambiguous }
+
+// Offline feasibility probe for a single trusted knot. Keep this in tests
+// until the Tangled CLI supports authenticated reads of both XRPC methods.
+service TangledDiscovery {
+    fn spaces(cursor: Option<str>) -> str fails { TangledDiscoveryError };
+    fn manifest(did: str) -> str fails { TangledDiscoveryError };
+}
+
+// User responses only. Indexer leases and service metadata are out of scope.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TangledSpace { uri: str, rev: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TangledSpaces { spaces: std.Vec<TangledSpace>, cursor: Option<str> }
+
+// listSpaces on the knot uses the last repository DID as its continuation.
+// Finish the inventory before requesting any manifests.
+fn space_dids() -> std.Vec<str> needs { TangledDiscovery } fails { TangledDiscoveryError } {
+    let dids = std.Vec.new<str>()
+    let cursor: Option<str> = .None
+    for _ in 0..100 {
+        let body = TangledDiscovery.spaces(cursor)?
+        if body.len() > 65_536 { fail .Limit }
+        let page = std.json.decode<TangledSpaces>(body) ?? fail .Response
+        if page.spaces.len() > 100 || dids.len() + page.spaces.len() > 1_000 { fail .Limit }
+        if page.spaces.is_empty() && cursor.is_some() { fail .Pagination }
+        for space in page.spaces {
+            if !valid_plc_did(space.uri) { fail .Identity }
+            if !dids.is_empty() && space.uri <= dids[dids.len() - 1] { fail .Pagination }
+            dids.push(space.uri.clone())
+        }
+        let .Some(next) = page.cursor else {
+            let field = std.json.Cursor.new(body).get_field("cursor") ?? fail .Response
+            if field.is_some() { fail .Pagination }
+            return dids
+        }
+        if page.spaces.is_empty() || next != dids[dids.len() - 1] { fail .Pagination }
+        cursor = .Some(next)
+    }
+    fail .Limit
+}
+
+// Suggestions for human review only. A matching slug cannot establish a
+// mapping, prove a shared history or authorize a Git configuration change.
+struct TangledCandidates { github_owner: str, by_slug: std.Map<str, str> }
+
+fn tangled_candidates(github_owner: str, owner_did: str) -> TangledCandidates
+    needs { TangledDiscovery } fails { TangledDiscoveryError } {
+    if !valid_owner(github_owner) || !valid_plc_did(owner_did) { fail .Identity }
+    let by_slug = std.Map.new<str, str>()
+    for did in space_dids()? {
+        if did == owner_did { fail .Identity }
+        let declaration = private_declaration(did, TangledDiscovery.manifest(did)?) ?? fail .Response
+        if declaration.owner != owner_did { continue }
+        let slug = std.text.ascii_lower_str(declaration.name)
+        if by_slug.contains(slug) { fail .Ambiguous }
+        by_slug.insert(slug, did.clone())
+    }
+    TangledCandidates { github_owner: github_owner.clone(), by_slug }
+}
+
+fn candidate_did(candidates: TangledCandidates, github: str) -> Option<str> {
+    if !valid_name(candidates.github_owner, github) { return .None }
+    let pair = github.split_once("/") ?? return .None
+    candidates.by_slug.get_cloned(std.text.ascii_lower_str(pair.after))
+}

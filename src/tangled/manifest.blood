@@ -41,19 +41,26 @@ struct TangledDeclaration { owner: str, name: str }
 fn manifest_matches(mapping: LocalMapping, text: str) -> bool {
     let .Some(owner) = mapping.owner_did else { return false }
     let did = destination_did(mapping.destination) ?? return false
-    if !valid_plc_did(owner) || did == owner { return false }
-    let record = std.json.decode<ManifestRecord>(text) ?? return false
+    let declaration = private_declaration(did, text) ?? return false
+    declaration.owner == owner
+}
+
+// A knot lists memberships, so the caller must separately check the owner.
+fn private_declaration(did: str, text: str) -> Option<TangledDeclaration> {
+    if !valid_plc_did(did) || text.len() > 65_536 { return .None }
+    let record = std.json.decode<ManifestRecord>(text) ?? return .None
     let value = record.value
     // Check the record CID's shape only. No content authentication here.
     if record.cid.len() != 59 || !record.cid.starts_with("bafyre") || !lower_base32(record.cid) {
-        return false
+        return .None
     }
     if record.uri != "at://$did/org.tangled.repo.manifest/self"
         || value.record_type != "org.tangled.repo.manifest" || value.visibility != "private"
-        || value.declaration.owner != owner || (try std.time.parse_rfc3339(value.created_at)).is_err() {
-        return false
+        || !valid_plc_did(value.declaration.owner) || value.declaration.owner == did
+        || !valid_record_key(value.declaration.name) || (try std.time.parse_rfc3339(value.created_at)).is_err() {
+        return .None
     }
-    valid_record_key(value.declaration.name)
+    .Some(value.declaration)
 }
 
 fn valid_record_key(name: str) -> bool {

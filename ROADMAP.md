@@ -52,9 +52,16 @@ Use synthetic data and disposable local repositories for development.
   cover the owner pin, changed identity, missing or public visibility,
   duplicate fields, excluded jobs, redaction and lock contention.
   A matching file cannot establish live privacy.
-- **Next.** Find a supported Tangled CLI path for a fresh authenticated
-  `com.atproto.repo.getRecord` read on the pinned knot. CLI 0.1.0's
-  Git helper and `util api` do not supply that method's credential.
+- **Private discovery investigated.** A [Blood probe](tests/tangled/discovery_tests.blood)
+  models paginated knot membership and private manifest reads. It excludes
+  collaborators' repositories and rejects ambiguous names, malformed pages
+  and incomplete reads. The [findings](DESIGN.md#private-tangled-discovery-experiment)
+  cover the authentication gap. Live setup still uses explicit mappings.
+- **Next.** Obtain a supported Tangled CLI path for authenticated
+  `org.tangled.space.listSpaces` and `com.atproto.repo.getRecord` on the
+  pinned knot. Validate both against known private repositories with
+  separate authorization. Check that discovery can recover a lost mapping
+  without changing any installed route.
   Verify the live identity, visibility and object format before any write.
   Test OAuth renewal separately. Keep writes to Tangled disabled.
   See [provider validation](#5-provider-validation-under-separate-authorization).
