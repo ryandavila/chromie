@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "account": "fixture.example",
+  "repositories": [
+    {
+      "id": 1,
+      "source": "/srv/projects/alpha",
+      "github": "fixture/alpha",
+      "destination": "https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+      "private_verified": false
+    },
+    {
+      "id": 2,
+      "source": "/srv/projects/team/beta",
+      "github": "fixture/beta",
+      "destination": "https://knot1.tangled.sh/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+      "private_verified": false
+    }
+  ]
+}

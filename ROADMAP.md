@@ -17,6 +17,15 @@ Use synthetic data and disposable local repositories for development.
   store binding changes, missing sources and exclusion during local capture.
   Planning alone cannot establish destination privacy or detect a replacement
   repository at the same path.
+- **Developer dual-push setup implemented.** [Bulk setup tests](tests/dual/setup_tests.blood)
+  cover depth, repository boundaries, conflicts, retry and failure isolation.
+  [Access tests](tests/dual/access_tests.blood) cover identity, command
+  isolation and Git helper listings. A disposable native build configured
+  two synthetic checkouts over loopback and recognized them on retry.
+  The drill rejected an inherited URL rewrite. With file-only test remotes,
+  a plain Git push updated both main branches.
+  The production command has no test origin override. Live privacy still
+  requires the developer's independent confirmation.
 - **Tangled preflight.** The service account reported a valid login but CLI
   0.1.0 could not find the private repository by DID through `repo view`.
   The [direct read check](scripts/check-tangled-read.sh) distinguished
@@ -36,7 +45,7 @@ Use synthetic data and disposable local repositories for development.
 - **Object format probe implemented.** The operator script accepts
   `--format`. A loopback Git HTTP drill with synthetic credentials
   distinguished empty and populated SHA-1 and SHA-256 repositories and
-  refused rejected credentials. Live compatibility remains unverified.
+  refused rejected credentials. The operator confirmed a live SHA-1 match.
 - **Offline manifest check implemented.** [Synthetic tests](tests/tangled/manifest_tests.blood)
   cover the owner pin, changed identity, missing or public visibility,
   duplicate fields, excluded jobs, redaction and lock contention.

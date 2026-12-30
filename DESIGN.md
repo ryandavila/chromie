@@ -63,6 +63,28 @@ destination from a folder name or Git remote. The `local_and_tangled`
 decision records intent only. Require independent verification of destination
 identity and privacy before any push. Local replicas remain separate.
 
+## Developer dual pushes
+
+The [folder command](src/dual/command.blood) walks trusted directories with
+an explicit depth limit. Its selection is independent of scheduled backups.
+Only an operator-confirmed private destination with an exact path and GitHub
+identity match is eligible. The [installer](src/dual/setup.blood) checks for
+conflicting Git routes and URL rewrites. It leaves global Git settings alone.
+
+During apply, a [read-only probe](src/dual/access.blood) asks Git's HTTPS
+helper for the object format and refs in a disposable bare repository.
+Anonymous success, missing credential exchange, incompatible formats or
+unknown ancestry block installation. The probe cannot establish ownership,
+privacy or push permission. A developer push remains a manual operation.
+Never use the operator flag to authorize unattended publication.
+
+The private directory lock serializes a batch. Create the per-ID include
+exclusively and activate it with one local Git config update. An interrupted
+attempt can reuse an identical file. Never overwrite a different one.
+Git's `branch.main.pushRemote` selects `both` while `branch.main.remote`
+stays on `origin`. The two pushes are independent. Removing a mapping
+from JSON does not revoke an installed route. Remove its local include.
+
 ## Optional GitHub inventory and policy
 
 The following workflow applies only to the separate GitHub commands. It

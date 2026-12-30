@@ -1,0 +1,159 @@
+namespace chromie
+
+struct DualOptions {
+    directory: str = ".",
+    depth: u64 = 1,
+    config: Option<str> = .None,
+    apply: bool = false,
+}
+
+fn dual_options(args: [str]) -> DualOptions fails { BackupError } {
+    let options = DualOptions {}
+    let folder = false
+    let depth = false
+    let mode = false
+    let i: u64 = 1
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--depth" => {
+                if depth || i == args.len { fail .InvalidStore }
+                let n = std.num.parse_u64(args[i]) ?? fail .InvalidStore
+                if "$n" != args[i] || n > 32 { fail .InvalidStore }
+                options.depth = n
+                depth = true
+                i += 1
+            },
+            "--config" => {
+                if options.config.is_some() || i == args.len || args[i].is_empty()
+                    || args[i].starts_with("-") { fail .InvalidStore }
+                options.config = .Some(args[i].clone())
+                i += 1
+            },
+            "--apply" | "--dry-run" => {
+                if mode { fail .InvalidStore }
+                options.apply = arg == "--apply"
+                mode = true
+            },
+            _ => {
+                if folder || arg.is_empty() || arg.starts_with("-") { fail .InvalidStore }
+                options.directory = arg.clone()
+                folder = true
+            },
+        }
+    }
+    if options.apply && options.config.is_none() { fail .InvalidStore }
+    options
+}
+
+fn dual_path(input: str) -> str needs { std.sys.Fs } fails { BackupError } {
+    let cwd = std.sys.Fs.resolve(".") ?? fail .UnsafePath
+    let absolute = std.path.normalize(std.path.join(cwd, input))
+    if !normalized_root(absolute) || (std.sys.Fs.resolve(input) ?? fail .UnsafePath) != absolute {
+        fail .UnsafePath
+    }
+    absolute
+}
+
+struct DualFolder { path: str, depth: u64 }
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "snake_case")
+enum DualAction {
+    Ready, Configured, AlreadyConfigured, OutOfScope, NotFound, Unverified,
+    OriginMismatch, Conflict, AccessFailed, FormatMismatch, HistoryMismatch, WriteFailed,
+}
+
+@derive(std.Json)
+struct DualDecision { id: str, action: DualAction }
+
+@derive(std.Json)
+struct DualReport {
+    dry_run: bool,
+    depth: u64,
+    worktrees: u64 = 0,
+    github: u64 = 0,
+    bare: u64 = 0,
+    symlinks: u64 = 0,
+    unsupported: u64 = 0,
+    repositories: std.Vec<DualDecision>,
+}
+
+// Visit the root at depth zero. Never explore the contents of a repository,
+// even when its layout is unsupported. Paths stay in memory.
+fn dual_walk(root: str, mut report: DualReport) -> std.Set<str>
+    needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    if marker_kind(root)? != .Some(.Dir) { fail .UnsafePath }
+    let stack: std.Vec<DualFolder> = [DualFolder { path: root.clone(), depth: 0 }]
+    let paths = std.Set.new<str>()
+    while !stack.is_empty() {
+        let folder = stack.pop() ?? fail .Storage
+        let path = folder.path
+        match (try local_kind(path)) {
+            .Ok(.Worktree) => {
+                report.worktrees += 1
+                if (try github_origin(path)).is_ok() { report.github += 1 }
+                paths.insert(path.clone())
+                continue
+            },
+            .Ok(.Bare) => { report.bare += 1; continue },
+            .Err(_) => { report.unsupported += 1; continue },
+            .Ok(.Other) => (),
+        }
+        if folder.depth == report.depth { continue }
+        let .Ok(list) = (try std.sys.Fs.list_lossless(path)) else {
+            report.unsupported += 1
+            continue
+        }
+        report.unsupported += list.invalid.len()
+        for entry in list.entries {
+            if entry.kind == .Symlink { report.symlinks += 1; continue }
+            if entry.kind != .Dir || entry.name.starts_with(".") { continue }
+            stack.push(DualFolder { path: "$path/${entry.name}", depth: folder.depth + 1 })
+        }
+    }
+    paths
+}
+
+fn dual_in_scope(root: str, source: str, depth: u64) -> bool {
+    if source == root { return true }
+    let tail = source.strip_prefix("$root/") ?? return false
+    tail.split("/").len() <= depth
+}
+
+fn dual_batch(options: DualOptions, root: str, dir: str, config: DualConfig) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, DualAccess } {
+    let report = DualReport { dry_run: !options.apply, depth: options.depth, repositories: [] }
+    let paths = dual_walk(root, mut report) ?? return fatal("cannot scan dual push folder")
+    let review = report.unsupported > 0
+    for mapping in config.repositories {
+        let action: DualAction = if !dual_in_scope(root, mapping.source, options.depth) {
+            .OutOfScope
+        } else if !paths.contains(mapping.source) {
+            .NotFound
+        } else {
+            setup_dual(dir, config.account, mapping, options.apply) ?? .Conflict
+        }
+        if !(action is .Ready | .Configured | .AlreadyConfigured | .OutOfScope) { review = true }
+        report.repositories.push(DualDecision { id: "${mapping.id}", action })
+    }
+    if print_line(std.json.encode(report)) != 0 { return 3 }
+    if review { 2 } else { 0 }
+}
+
+fn run_dual(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, DualAccess } {
+    let options = dual_options(args) ?? return fatal("usage: chromie setup-dual-push [DIRECTORY] [--depth N] [--config FILE] [--dry-run | --apply]")
+    let root = dual_path(options.directory) ?? return fatal("invalid dual push folder")
+    let .Some(input) = options.config else {
+        return dual_batch(options, root, "", DualConfig { version: 1, account: "", repositories: [] })
+    }
+    let file = dual_path(input) ?? return fatal("invalid dual push config path")
+    let dir = std.path.parent(file) ?? return fatal("invalid dual push config directory")
+    let lock = try { batch_lock(dir)? } catch {
+        error => return backup_failure(error),
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let config = dual_config(dir, file) ?? return fatal("invalid or unreadable private dual push config")
+    dual_batch(options, root, dir, config)
+}

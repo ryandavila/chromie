@@ -1,0 +1,101 @@
+namespace chromie
+
+struct DualRemote { format: str, main: Option<str> }
+
+service DualAccess {
+    fn inspect(dir: str, account: str, destination: str) -> DualRemote fails { BackupError };
+}
+
+// Use the Git helper's parsed format, including for empty repositories.
+// The first section is the helper capability list. Only accept a successful
+// option reply followed by one format line and a complete ref listing.
+fn dual_advertisement(text: str) -> DualRemote fails { BackupError } {
+    let parts = text.split_once("\n\nok\n:object-format ") ?? fail .Source
+    if !parts.before.lines().contains("object-format") { fail .Source }
+    let body = parts.after.strip_suffix("\n\n") ?? fail .Source
+    let lines = body.lines()
+    if lines.is_empty() || (lines[0] != "sha1" && lines[0] != "sha256") { fail .Source }
+    let format = lines[0].clone()
+    let main: Option<str> = .None
+    for i in 1..lines.len() {
+        let pair = lines[i].split_once(" ") ?? fail .Source
+        if pair.after == "HEAD" { continue }
+        if !pair.after.starts_with("refs/") || !valid_oid(pair.before)
+            || (pair.before.len() == 40) != (format == "sha1") { fail .Source }
+        if pair.after == "refs/heads/main" {
+            if main.is_some() { fail .Source }
+            main = .Some(pair.before.clone())
+        }
+    }
+    if lines.len() > 1 && main.is_none() { fail .Source }
+    DualRemote { format, main }
+}
+
+fn dual_listing(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { BackupError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }) ?? fail .Source
+    let bytes = std.bytes.Bytes.new()
+    try {
+        std.sys.IoChild.write_all(mut child, "capabilities\noption object-format true\nlist\n\n")?
+        std.sys.IoChild.close_stdin(mut child)
+        while std.sys.IoChild.read_stdout_within(mut child, mut bytes, 40_000_000_000)? != 0 {
+            if bytes.len() > 1_048_576 { break }
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            fail .Source
+        },
+    }
+    if bytes.len() > 1_048_576 {
+        std.sys.IoChild.abort(move child)
+        fail .Source
+    }
+    let status = std.sys.IoChild.wait(move child) ?? fail .Source
+    if status != (std.sys.Exit.Code { code: 0 }) { fail .Source }
+    bytes.to_str() ?? fail .Source
+}
+
+struct DualProbe { stage: str, home: str, account: str, destination: str }
+
+fn dual_probe(probe: DualProbe, auth: bool) -> std.sys.Command fails { BackupError } {
+    let DualProbe { stage, home, account, destination } = probe
+    if !normalized_root(home) || !dual_handle(account) || destination_did(destination).is_none() { fail .Source }
+    let cmd = backup_command(stage, [])
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin", "HOME=$stage", "TANGLED_USER=$account", "LC_ALL=C",
+        "CHROMIE_LOGIN_HOME=$home",
+        "GIT_DIR=.", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_ALLOW_PROTOCOL=https", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/bin/false",
+    ])
+    if auth {
+        let helper = r#"!f() { case "$1" in get) touch requested ;; store) touch accepted ;; esac; export HOME="$CHROMIE_LOGIN_HOME"; exec /usr/local/bin/tangled git credential "$1"; }; f"#
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "credential.https://knot1.tangled.sh.helper=$helper")
+    }
+    for arg in ["-c", "http.sslVerify=true", "-c", "http.followRedirects=false", "-c", "http.proxy=",
+                "-c", "protocol.version=0", "remote-https", "probe", destination.clone()] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, 40_000_000_000)
+    cmd
+}
+
+layer TangledRead: DualAccess needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    fn inspect(dir: str, account: str, destination: str) -> DualRemote fails { BackupError } {
+        let home = std.sys.Env.var("HOME") ?? fail .Source
+        let stage = "$dir/.probe-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.create_dir_mode(stage, 0o700) ?? fail .Storage
+        defer discard_stage(stage)?
+        init_bare(stage, "sha1")?
+        let probe = DualProbe { stage: stage.clone(), home, account: account.clone(), destination: destination.clone() }
+        let anonymous = dual_probe(probe, false)?
+        if (try dual_listing(anonymous)).is_ok() { fail .Source }
+        let listing = dual_listing(dual_probe(probe, true)?)?
+        if marker_kind("$stage/requested")? != .Some(.File) || marker_kind("$stage/accepted")? != .Some(.File) {
+            fail .Source
+        }
+        dual_advertisement(listing)?
+    }
+}

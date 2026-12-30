@@ -1,0 +1,63 @@
+namespace chromie
+
+test "bulk arguments default to the current directory and reject ambiguous scope" {
+    let defaults = dual_options(["setup-dual-push"])?
+    assert defaults.directory == "." && defaults.depth == 1 && !defaults.apply && defaults.config.is_none()
+    let nested = dual_options(["setup-dual-push", "--depth", "3", "group", "--config", "jobs.json", "--apply"])?
+    assert nested.depth == 3 && nested.directory == "group" && nested.apply
+    assert (try dual_options(["setup-dual-push", "--apply"])).is_err()
+    assert (try dual_options(["setup-dual-push", "--depth"])).is_err()
+    assert (try dual_options(["setup-dual-push", "--dry-run", "--apply", "--config", "file"])).is_err()
+    assert (try dual_options(["setup-dual-push", "--config", "--apply"])).is_err()
+    assert (try dual_options(["setup-dual-push", "a", "b"])).is_err()
+    assert (try dual_options(["setup-dual-push", "--depth", "2", "--depth", "4"])).is_err()
+    for bad in ["-1", "0.1", "33", "18446744073709551616", "all", ""] {
+        assert (try dual_options(["setup-dual-push", "--depth", bad.clone()])).is_err()
+    }
+    assert dual_in_scope("/projects", "/projects", 0)
+    assert dual_in_scope("/projects", "/projects/group/one", 2)
+    assert !dual_in_scope("/projects", "/projects/group/one", 1)
+    assert !dual_in_scope("/projects", "/projects-other/one", 3)
+}
+
+test "bulk probe parses empty and populated Git helper listings and rejects ambiguity" {
+    let start = "stateless-connect\nfetch\noption\nobject-format\n\nok\n:object-format "
+    let oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let empty = dual_advertisement("${start}sha256\n\n")?
+    assert empty.format == "sha256" && empty.main.is_none()
+    let listing = "${start}sha1\n@refs/heads/main HEAD\n$oid refs/heads/main\n$oid refs/tags/v1\n\n"
+    let remote = dual_advertisement(listing)?
+    assert remote.main == .Some(oid.clone()) && remote.format == "sha1"
+    for bad in [
+        "${start}sha1\n", "${start}sha512\n\n", "ok\n:object-format sha1\n\n",
+        listing.replace("sha1", "sha256"), listing.replace("ok", "unsupported"),
+        listing.replace("refs/tags/v1", "refs/heads/main"), listing.replace("main", "other"),
+        listing.replace(oid, "invalid"), listing.replace("sha1", "sha1\n:object-format sha1"),
+    ] { assert (try dual_advertisement(bad)).is_err() }
+}
+
+test "bulk authentication runs only on the exact HTTPS knot in an isolated Git process" {
+    let probe = DualProbe {
+        stage: "/stage", home: "/private", account: "fixture.example",
+        destination: "https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    }
+    let cmd = dual_probe(probe, true)?
+    assert cmd.cwd == "/stage" && cmd.program == "/usr/bin/git" && cmd.timeout_ns > 0
+    assert cmd.args.contains("remote-https") && cmd.args.contains("http.followRedirects=false")
+    assert cmd.args.contains("credential.helper=") && cmd.args.contains("http.sslVerify=true")
+    assert !cmd.args.contains("push") && !cmd.args.contains("fetch")
+    let env = cmd.env ?? []
+    assert env.contains("GIT_CONFIG_GLOBAL=/dev/null") && env.contains("TANGLED_USER=fixture.example")
+    assert env.contains("HOME=/stage") && env.contains("CHROMIE_LOGIN_HOME=/private")
+    assert env.contains("GIT_ALLOW_PROTOCOL=https") && env.contains("GIT_TERMINAL_PROMPT=0")
+    for arg in dual_probe(probe, false)?.args { assert !arg.contains("tangled git credential") }
+    for bad in ["x", ".x.y", "a.b\n", "x.y;id", "x..example", "x.y$(test)"] {
+        assert !dual_handle(bad)
+    }
+    for bad in ["git@evil.invalid:a/b", "https://github.com/a/b?token", "https://user@github.com/a/b",
+                "https://github.com/a/name\nother", "https://github.com/a/b/../c", "git@github.com:a/b#x"] {
+        assert (try github_name(bad)).is_err()
+    }
+    probe.destination = "https://knot1.tangled.sh/other"
+    assert (try dual_probe(probe, true)).is_err()
+}

@@ -1,0 +1,116 @@
+namespace chromie
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DualMapping {
+    id: u64,
+    source: str,
+    github: str,
+    destination: str,
+    private_verified: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DualConfig { version: u64, account: str, repositories: std.Vec<DualMapping> }
+
+fn dual_private_file(file: str) -> str needs { std.sys.Fs } fails { BackupError } {
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? fail .Storage
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? fail .Storage
+    if info.kind != .File || info.nlink != 1 || (info.mode & 0o077) != 0 { fail .UnsafePath }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 1_048_576) ?? fail .Storage
+    bytes.to_str() ?? fail .InvalidStore
+}
+
+// The handle is interpolated into a Git helper. Accept only DNS labels.
+fn dual_handle(account: str) -> bool {
+    if account.len() > 253 || !account.contains(".") { return false }
+    for label in account.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+        }
+    }
+    true
+}
+
+fn dual_config(dir: str, file: str) -> DualConfig needs { std.sys.Fs } fails { BackupError } {
+    let ancestor = dir.clone()
+    while ancestor != "/" {
+        if marker_kind("$ancestor/.git")?.is_some() { fail .UnsafePath }
+        ancestor = std.path.parent(ancestor) ?? fail .UnsafePath
+    }
+    let config = std.json.decode<DualConfig>(dual_private_file(file)?) ?? fail .InvalidStore
+    if config.version != 1 || !dual_handle(config.account) || config.repositories.is_empty() {
+        fail .InvalidStore
+    }
+    let ids = std.Set.new<u64>()
+    let sources = std.Set.new<str>()
+    let names = std.Set.new<str>()
+    let destinations = std.Set.new<str>()
+    for repo in config.repositories {
+        let pair = repo.github.split_once("/") ?? fail .InvalidStore
+        if repo.id == 0 || !ids.insert(repo.id) || !normalized_root(repo.source)
+            || !separate_paths(dir, repo.source) || !sources.insert(repo.source.clone())
+            || !valid_owner(pair.before) || !valid_name(pair.before, repo.github)
+            || !names.insert(std.text.ascii_lower_str(repo.github))
+            || destination_did(repo.destination).is_none()
+            || !destinations.insert(repo.destination.clone()) { fail .InvalidStore }
+    }
+    config
+}
+
+fn github_name(url: str) -> str fails { BackupError } {
+    let path = url.strip_prefix("git@github.com:") ?? url.strip_prefix("https://github.com/")
+        ?? url.strip_prefix("ssh://git@github.com/") ?? fail .Source
+    let name = path.strip_suffix(".git") ?? path
+    let pair = name.split_once("/") ?? fail .Source
+    if !valid_owner(pair.before) || !valid_name(pair.before, name) { fail .Source }
+    name
+}
+
+fn github_origin(path: str) -> str needs { std.sys.Process } fails { BackupError } {
+    let urls = git_text(path, ["remote", "get-url", "--all", "origin"])?
+    let url = urls.strip_suffix("\n") ?? fail .Source
+    let _ = github_name(url)?
+    if git_text(path, ["remote", "get-url", "--push", "--all", "origin"])? != urls { fail .Source }
+    url
+}
+
+fn dual_settings(origin: str, target: str, account: str) -> str {
+    let text = r#"[remote "tangled"]
+    url = %TARGET%
+    fetch = refs/heads/*:refs/remotes/tangled/*
+    skipDefaultUpdate = true
+    tagOpt = --no-tags
+[remote "both"]
+    url = %ORIGIN%
+    pushurl = %ORIGIN%
+    pushurl = %TARGET%
+    push = refs/heads/main:refs/heads/main
+    skipDefaultUpdate = true
+[branch "main"]
+    pushRemote = both
+[http "https://knot1.tangled.sh/"]
+    followRedirects = false
+    sslVerify = true
+[credential "https://knot1.tangled.sh"]
+    helper =
+    helper = "!TANGLED_USER=%ACCOUNT% /usr/local/bin/tangled git credential 2>/dev/null"
+    helper = "!f() { test \"$1\" != get || echo quit=true; }; f"
+"#
+    text.replace("%ACCOUNT%", account).replace("%TARGET%", target).replace("%ORIGIN%", origin)
+}
+
+// Never overwrite a user's file. A complete file left by an interrupted
+// installation can be reused only if it still matches the entire policy.
+fn write_dual_file(file: str, text: str) needs { std.sys.Fs } fails { BackupError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600) ?? fail .Storage
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text) ?? fail .Storage
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Storage
+}

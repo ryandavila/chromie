@@ -1,0 +1,261 @@
+namespace chromie
+
+layer FixtureKnot(format: str, main: Option<str>): DualAccess {
+    fn inspect(_dir: str, _account: str, _destination: str) -> DualRemote fails { BackupError } {
+        if format == "offline" { fail .Source }
+        DualRemote { format: format.clone(), main: main.clone() }
+    }
+}
+
+fn dual_example(root: str) -> str {
+    r#"{"version":1,"account":"fixture.example","repositories":[
+      {"id":1,"source":"ROOT/projects/source","github":"fixture/alpha",
+       "destination":"https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa","private_verified":true},
+      {"id":2,"source":"ROOT/projects/group/source","github":"fixture/beta",
+       "destination":"https://knot1.tangled.sh/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb","private_verified":true}
+    ]}"#.replace("ROOT", root)
+}
+
+fn dual_fixture(root: str) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { BackupError, std.sys.IoError, CommandError } {
+    let dir = "$root/private"
+    let file = "$dir/setup.json"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    std.sys.Fs.create_dir_mode("$root/projects", 0o700)?
+    std.sys.Fs.create_dir_mode("$root/projects/group", 0o700)?
+    for pair in ["projects", "projects/group"] {
+        let parent = "$root/$pair"
+        repositories(parent)?
+        let url = if pair == "projects" { "git@github.com:fixture/alpha.git" } else { "https://github.com/fixture/beta" }
+        let _ = local_git(parent, "source", ["remote", "add", "origin", url.clone()])?
+        let _ = local_git(parent, "source", ["config", "branch.main.remote", "origin"])?
+        let _ = local_git(parent, "source", ["config", "branch.main.merge", "refs/heads/main"])?
+    }
+    write_dual_file(file, dual_example(root))?
+    file
+}
+
+test "dual scan depth includes the root, stops at Git boundaries and skips symlinks" {
+    provide { BatchHost, FixtureKnot("offline", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let _ = dual_fixture(root)?
+        let projects = "$root/projects"
+        repositories("$projects/source")?
+        std.sys.Fs.symlink("$projects/group", "$projects/alias")?
+        let report = DualReport { depth: 1, dry_run: true, repositories: [] }
+        let paths = dual_walk(projects, mut report)?
+        assert paths.len() == 1 && report.worktrees == 1 && report.github == 1
+        assert report.symlinks == 1 && report.bare == 1
+        assert run_dual(["setup-dual-push", "--depth", "4", projects.clone()]) == 0
+        let scan = std.json.decode<DualReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert scan.dry_run && scan.worktrees == 2 && scan.github == 2 && scan.bare == 2
+        assert scan.repositories.is_empty() && scan.symlinks == 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_dual(["setup-dual-push", "$projects/source", "--depth", "0"]) == 0
+        let here = std.json.decode<DualReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert here.worktrees == 1 && here.bare == 0
+        assert (try dual_path("$projects/alias")).is_err()
+    }
+}
+
+test "dual preview is offline and applying a depth limit only changes selected checkouts once" {
+    provide { BatchHost, FixtureKnot("sha1", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let file = dual_fixture(root)?
+        let projects = "$root/projects"
+        let before = read_state_file("$projects/source/.git/config")?
+        let other = read_state_file("$projects/group/source/.git/config")?
+        let refs = ref_map(projects, "source")?
+        assert run_dual(["setup-dual-push", projects.clone(), "--config", file.clone(), "--dry-run"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains(root) && !out.contains("fixture") && !out.contains("did:") && !out.contains("https")
+        let plan = std.json.decode<DualReport>(out)?
+        assert plan.dry_run && plan.repositories[0].action == .Ready && plan.repositories[1].action == .OutOfScope
+        assert read_state_file("$projects/source/.git/config")? == before
+        assert std.sys.Fs.list("$root/private")?.len() == 1
+        std.sys.Stdio.Capture.clear_stdout()
+        let args = ["setup-dual-push", projects.clone(), "--config", file.clone(), "--apply"]
+        assert run_dual(args) == 0
+        let applied = std.json.decode<DualReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !applied.dry_run && applied.repositories[0].action == .Configured
+        assert read_state_file("$projects/group/source/.git/config")? == other
+        let installed = read_state_file("$projects/source/.git/config")?
+        assert !installed.contains("did:") && !installed.contains("fixture.example")
+        assert local_git(projects, "source", ["config", "branch.main.remote"])? == "origin\n"
+        assert local_git(projects, "source", ["config", "branch.main.pushRemote"])? == "both\n"
+        assert local_git(projects, "source", ["remote", "get-url", "--push", "--all", "both"])? ==
+            "git@github.com:fixture/alpha.git\nhttps://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa\n"
+        assert (std.sys.Fs.stat("$root/private/dual-1.gitconfig")?.mode & 0o777) == 0o600
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_dual(["setup-dual-push", projects.clone(), "--depth", "2", "--config", file.clone(), "--apply"]) == 0
+        let again = std.json.decode<DualReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert again.repositories[0].action == .AlreadyConfigured && again.repositories[1].action == .Configured
+        assert read_state_file("$projects/source/.git/config")? == installed
+        assert ref_map(projects, "source")? == refs
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "bulk config rejects duplicates, unknown fields and unsafe destinations before any write" {
+    provide { BatchHost, FixtureKnot("sha1", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let file = dual_fixture(root)?
+        let text = dual_example(root)
+        let before = read_state_file("$root/projects/source/.git/config")?
+        let args = ["setup-dual-push", "$root/projects", "--config", file.clone(), "--apply"]
+        for bad in [
+            text.replace("fixture.example", "fixture;hidden.example"),
+            text.replace("knot1.tangled.sh", "untrusted.example"),
+            text.replace("bbbbbbbbbbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaaaaaaaaaa"),
+            text.replace("projects/group/source", "projects/source"),
+            text.replace("fixture/beta", "fixture/Alpha"),
+            text.replace("\"id\":2", "\"id\":1"),
+            text.replace("\"version\":1", "\"version\":1,\"version\":1"),
+            text.replace("\"version\":1", "\"version\":2"),
+            text.replace("\"private_verified\":true", "\"typo\":true"),
+            text.replace("projects/source", "private/nested"),
+        ] {
+            std.sys.Fs.remove(file)?
+            write_dual_file(file, bad)?
+            assert run_dual(args) == 3
+        }
+        std.sys.Fs.remove(file)?
+        write_dual_file(file, text)?
+        let lock = batch_lock("$root/private")?
+        defer std.sys.Fs.close_quiet(move lock)
+        assert run_dual(args) == 4
+        assert read_state_file("$root/projects/source/.git/config")? == before
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert !errors.contains("hidden") && !errors.contains(root) && !errors.contains("did:")
+    }
+}
+
+test "a blocked origin cannot redirect a job and a valid sibling remains independent" {
+    provide { BatchHost, FixtureKnot("sha1", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let file = dual_fixture(root)?
+        let projects = "$root/projects"
+        let _ = local_git(projects, "source", ["remote", "set-url", "--push", "origin", "https://canary@example.invalid/changed"])?
+        let before = read_state_file("$projects/source/.git/config")?
+        assert run_dual(["setup-dual-push", projects.clone(), "--config", file, "--apply", "--depth", "2"]) == 2
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let result = std.json.decode<DualReport>(out)?
+        assert result.repositories[0].action == .OriginMismatch && result.repositories[1].action == .Configured
+        assert !out.contains("canary") && !out.contains(root) && !out.contains("fixture")
+        assert read_state_file("$projects/source/.git/config")? == before
+        assert !std.sys.Fs.exists("$root/private/dual-1.gitconfig")?
+    }
+}
+
+test "privacy, access, object format and ancestry failures cannot change checkout settings" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let file = dual_fixture(root)?
+        let state = "$root/private"
+        let config = dual_config(state, file)?
+        let repo = config.repositories[0]
+        let before = read_state_file("$root/projects/source/.git/config")?
+        provide { FixtureKnot("offline", .None) } {
+            assert setup_dual(state, config.account, repo, false)? == .Ready
+            assert setup_dual(state, config.account, repo, true)? == .AccessFailed
+        }
+        provide { FixtureKnot("sha256", .None) } {
+            assert setup_dual(state, config.account, repo, true)? == .FormatMismatch
+        }
+        provide { FixtureKnot("sha1", .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) } {
+            assert setup_dual(state, config.account, repo, true)? == .HistoryMismatch
+        }
+        provide { FixtureKnot("sha1", .None) } {
+            repo.private_verified = false
+            assert setup_dual(state, config.account, repo, true)? == .Unverified
+        }
+        assert read_state_file("$root/projects/source/.git/config")? == before
+        assert std.sys.Fs.list(state)?.len() == 1
+    }
+}
+
+test "dual setup preserves conflicting Git settings, recovers staged files and detects drift" {
+    provide { BatchHost, FixtureKnot("sha1", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let file = dual_fixture(root)?
+        let state = "$root/private"
+        let config = dual_config(state, file)?
+        let repo = config.repositories[0]
+        let path = repo.source
+        let managed = "$state/dual-1.gitconfig"
+        let _ = git_text(path, ["config", "branch.main.pushRemote", "mine"])?
+        assert setup_dual(state, config.account, repo, true)? == .Conflict
+        assert git_text(path, ["config", "branch.main.pushRemote"])? == "mine\n"
+        let _ = git_text(path, ["config", "--unset", "branch.main.pushRemote"])?
+        std.sys.Fs.symlink(file, managed)?
+        assert (try setup_dual(state, config.account, repo, true)).is_err()
+        std.sys.Fs.remove(managed)?
+        let text = dual_settings(github_origin(path)?, repo.destination, config.account)
+        write_dual_file(managed, text)?
+        assert setup_dual(state, config.account, repo, true)? == .Configured
+        std.sys.Fs.remove(managed)?
+        write_dual_file(managed, "# manual edit\n")?
+        assert setup_dual(state, config.account, repo, true)? == .Conflict
+        assert read_state_file(managed)? == "# manual edit\n"
+    }
+}
+
+test "dual setup skips unlisted checkouts, validates a fast-forward and supports removing just the include" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let file = dual_fixture(root)?
+        let path = "$root/projects/source"
+        let oid = git_text(path, ["rev-parse", "main"])?.trim()
+        let _ = local_git(root, "projects/source", ["commit", "--allow-empty", "-m", "advance"])?
+        std.sys.Fs.create_dir_mode("$root/projects/extra", 0o700)?
+        repositories("$root/projects/extra")?
+        let extra = "$root/projects/extra/source/.git/config"
+        let before = read_state_file(extra)?
+        let _ = git_text("$root/projects/group/source", ["remote", "add", "both", "file:///unrelated"])?
+        provide { FixtureKnot("sha1", .Some(oid)) } {
+            assert run_dual(["setup-dual-push", "$root/projects", "--config", file, "--depth", "2", "--apply"]) == 2
+            let report = std.json.decode<DualReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.worktrees == 3 && report.repositories.len() == 2
+            assert report.repositories[0].action == .Configured && report.repositories[1].action == .Conflict
+        }
+        assert read_state_file(extra)? == before
+        let _ = git_text(path, ["config", "--local", "--fixed-value", "--unset", "include.path", "$root/private/dual-1.gitconfig"])?
+        assert git_text(path, ["remote"])? == "origin\n"
+        assert git_text(path, ["config", "branch.main.remote"])? == "origin\n"
+    }
+}
+
+test "dual scan stops at gitfiles and config reads reject symlinks and hard links" {
+    provide { BatchHost, FixtureKnot("offline", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let file = dual_fixture(root)?
+        let projects = "$root/projects"
+        std.sys.write_text("$projects/group/.git", "gitdir: /invalid\n")?
+        assert run_dual(["setup-dual-push", projects.clone(), "--config", file.clone(), "--depth", "3"]) == 2
+        let report = std.json.decode<DualReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.unsupported == 1 && report.worktrees == 1
+        assert report.repositories[1].action == .NotFound
+        let alias = "$root/private/alias"
+        std.sys.Fs.symlink(file, alias)?
+        assert run_dual(["setup-dual-push", projects.clone(), "--config", alias]) == 3
+        std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str("$root/private/duplicate"))?
+        assert run_dual(["setup-dual-push", projects, "--config", file]) == 3
+    }
+}

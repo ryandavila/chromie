@@ -16,6 +16,63 @@ Discord delivery are still planned. The optional GitHub commands are
 separate experiments. Running without arguments checks Git's version.
 Keep an independent backup while testing.
 
+## Set up dual pushes for a folder
+
+Run this as the developer who uses Git. Start with an offline inventory
+from the current directory or a selected folder.
+
+```sh
+chromie setup-dual-push --depth 2
+chromie setup-dual-push ~/projects --depth 3
+```
+
+The starting folder is depth 0. The default depth of 1 includes its
+immediate children. Depth 2 also finds `~/projects/group/repo` when starting
+at `~/projects`. Use 0 through 32. The scan stops at repository boundaries.
+It skips hidden child directories, symlinks, bare repositories and linked
+worktrees. Counts stay anonymous. No configuration means inventory only.
+
+For selected checkouts, put a [JSON mapping](examples/dual-push.json) in a
+private directory outside all repositories. Use mode 0700 for the directory
+and 0600 for the file. Give each checkout a unique numeric ID, canonical
+absolute path, exact GitHub `owner/name` and direct Tangled repository DID
+URL. Use one file per account. Independently verify the destination owner,
+DID and private setting in Tangled before setting its `private_verified` to
+`true`. This is your confirmation. Chromie cannot yet verify live visibility.
+
+```sh
+config="$HOME/.config/chromie/dual-push.json"
+chromie setup-dual-push ~/projects --depth 2 --config "$config" --dry-run
+chromie setup-dual-push ~/projects --depth 2 --config "$config" --apply
+```
+
+The preview is the default. It prints counts and decisions by ID. Only
+`--apply` contacts the mapped knot, using the developer's existing Tangled
+CLI login. It checks access, compatible Git object formats and whether
+the existing remote main can fast-forward. A new empty destination is OK.
+Chromie never creates a remote repository, fetches objects or pushes.
+
+Each eligible checkout needs a local `main` tracking `origin/main` and one
+matching GitHub fetch and push URL. The command adds a local Git include
+pointing to `dual-ID.gitconfig` beside your mapping. Keep this file private
+and in place. Existing managed settings are recognized on rerun. Conflicting
+settings require review. Unlisted and out-of-scope repositories stay untouched.
+
+After setup, plain `git push` on `main` sends that branch to GitHub and
+Tangled. Pulls still use GitHub. Other branches keep their existing behavior.
+Use `git push origin main` or `git push tangled main` for one host. A push to
+two hosts can succeed on just one. Check both before retrying. Fetch from
+`origin` to refresh its tracking ref if Git still reports local commits ahead.
+To undo setup, run the following inside that checkout with its actual ID.
+
+```sh
+git config --local --fixed-value --unset include.path "$HOME/.config/chromie/dual-1.gitconfig"
+```
+
+Exit 2 flags a checkout or scan that needs review. Siblings still run.
+Exit 3 means invalid setup or output failure. Exit 4 means the private
+configuration directory is busy.
+
 ## Scan a local repository directory
 
 Run `chromie scan-local SOURCES` with the canonical absolute path to a
@@ -392,6 +449,7 @@ the checkout root. Start at [main.blood](src/main.blood) for CLI dispatch.
 - [backup](src/backup/) handles Git, snapshots, replication and recovery.
 - [github](src/github/) contains the optional inventory and fetch workflow.
 - [tangled](src/tangled/) checks destination identities and manifest records offline.
+- [dual](src/dual/) previews and configures developer Git push routes.
 
 Install Git at `/usr/bin/git`, Clang 16 or newer and the Blood version pinned in
 `package.blood` (0.0.25). Check the [platform requirements](https://github.com/anomalyco/blood#readme).
