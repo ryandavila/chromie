@@ -11,8 +11,8 @@ branches and tags as they exist on disk. Changes on other machines need to
 reach those local refs before Chromie can protect them. Remote-tracking
 branches and uncommitted files are outside the snapshot.
 
-Hourly systemd examples cover local jobs only. Tangled replication and
-Discord delivery are still planned. The optional GitHub commands are
+Hourly systemd examples cover local jobs only. Automated Tangled replication
+and Discord delivery are still planned. The optional GitHub inventory commands are
 separate experiments. Running without arguments checks Git's version.
 Keep an independent backup while testing.
 
@@ -50,7 +50,7 @@ The preview is the default. It prints counts and decisions by ID. Only
 `--apply` contacts the mapped knot, using the developer's existing Tangled
 CLI login. It checks access, compatible Git object formats and whether
 the existing remote main can fast-forward. A new empty destination is OK.
-Chromie never creates a remote repository, fetches objects or pushes.
+Setup never creates a remote repository, fetches objects or pushes.
 
 Each eligible checkout needs a local `main` tracking `origin/main` and one
 matching GitHub fetch and push URL. The command adds a local Git include
@@ -83,6 +83,41 @@ git config --local --fixed-value --unset include.path "$HOME/.config/chromie/dua
 Exit 2 flags a checkout or scan that needs review. Siblings still run.
 Exit 3 means invalid setup or output failure. Exit 4 means the private
 configuration directory is busy.
+
+## Push main to both hosts
+
+Run these commands inside a mapped checkout, including from a subdirectory.
+The first previews local settings offline. **The second publishes committed
+history to both hosts.** Verify the Tangled owner, DID and private visibility
+before using it. Chromie relies on your `private_verified` confirmation.
+
+```sh
+chromie push --dry-run
+chromie push
+```
+
+The default mapping is `~/.config/chromie/dual-push.json`. Pass
+`--config FILE` to select another. The checkout must be on `main` tracking
+`origin/main`, with the matching `origin`, `tangled` and `both` routes from
+[setup](#set-up-dual-push-for-a-folder). Earlier manually configured
+checkouts also require an explicit mapping. No alias is needed.
+
+Chromie sends one commit to GitHub first. A confirmed GitHub push refreshes
+`origin/main` without fetching. Chromie then checks Tangled access, format
+and ancestry and sends the same commit. Only `main` is pushed. Use a known
+SSH host key and default key or agent for GitHub SSH, or a noninteractive
+Git credential helper for GitHub HTTPS. Tangled uses its CLI login.
+The isolated sender skips checkout hooks, including Git LFS uploads.
+Run any required project checks separately.
+
+The JSON result reports each host independently. Exit 0 means both pushes
+and the tracking update succeeded, or the offline preview passed. Exit 2
+means review is needed. If GitHub is unconfirmed, Tangled is skipped.
+If only Tangled failed, GitHub stays updated. Resolve the cause and rerun
+`chromie push` after checking the current commit. An unchanged host reports
+`up_to_date`. For a history mismatch, compare both histories before retrying.
+Exit 3 indicates a setup or execution error and exit 4 a busy directory.
+Plain `git push` retains the behavior described above.
 
 ## Scan a local repository directory
 
@@ -118,7 +153,7 @@ enrolling or running jobs. Keep the root private (0700) and the file private
 - Leave `selection.mappings` empty for local backups only. For each intended
   Tangled copy, pin the job ID, exact source path and direct repository DID
   URL. The example plans a second copy for job 1 and keeps job 2 local.
-  **No command publishes to Tangled.** The planner cannot prove privacy.
+  Local jobs never publish to Tangled. The planner cannot prove privacy.
 
 The offline plan prints IDs, decisions and counts. Exit 2 means review is
 needed. Check for unlisted repositories, skipped links, unsupported sources,

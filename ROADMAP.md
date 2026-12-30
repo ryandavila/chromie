@@ -54,6 +54,12 @@ file or looking up repository DIDs by hand. The commands below are proposed.
   a plain Git push updated both main branches.
   The production command has no test origin override. Live privacy still
   requires the developer's independent confirmation.
+- **Manual developer push implemented.** `chromie push` pins one commit,
+  refreshes `origin/main` on GitHub success and reports Tangled separately.
+  [Disposable Git tests](tests/dual/push_tests.blood) cover retries,
+  divergence, recovery and concurrent changes. The native preview ran
+  from a nested folder. Live validation of the new command still needs
+  separate authorization.
 - **Tangled preflight.** The service account reported a valid login but CLI
   0.1.0 could not find the private repository by DID through `repo view`.
   The [direct read check](scripts/check-tangled-read.sh) distinguished
@@ -89,7 +95,7 @@ file or looking up repository DIDs by hand. The commands below are proposed.
   separate authorization. Check that discovery can recover a lost mapping
   without changing any installed route.
   Verify the live identity, visibility and object format before any write.
-  Test OAuth renewal separately. Keep writes to Tangled disabled.
+  Test OAuth renewal separately. Keep automated writes to Tangled disabled.
   See [provider validation](#5-provider-validation-under-separate-authorization).
 
 ## 0. Git probe — complete

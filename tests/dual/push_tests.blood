@@ -1,0 +1,273 @@
+namespace chromie
+
+// Real Git over file transport. The production binary has no URL override.
+layer FilePush(root: str): PushTransport needs { std.sys.Process, std.sys.Env } {
+    fn send(stage: str, host: PushHost, url: str, account: str, tip: str) -> str fails { BackupError } {
+        let remote = if host == .Github { "origin" } else { "tangled" }
+        let cmd = push_command(stage, host, url, account)?
+        let env = cmd.env ?? fail .Source
+        for i in 0..env.len() {
+            if env[i].starts_with("GIT_ALLOW_PROTOCOL=") { env[i] = "GIT_ALLOW_PROTOCOL=file" }
+            if env[i].starts_with("CHROMIE_URL=") { env[i] = "CHROMIE_URL=$root/$remote.git" }
+        }
+        if !env.contains("GIT_ALLOW_PROTOCOL=file") || !env.contains("CHROMIE_URL=$root/$remote.git") {
+            fail .UnsafePath
+        }
+        cmd.env = .Some(env)
+        send_main(mut cmd, host, tip)?
+    }
+}
+
+layer RevokeDuringProbe(root: str): DualAccess needs { std.sys.Fs } {
+    fn inspect(dir: str, _account: str, _destination: str) -> DualRemote fails { BackupError } {
+        let file = "$dir/setup.json"
+        std.sys.Fs.remove(file) ?? fail .Storage
+        write_dual_file(file, dual_example(root).replace("true", "false"))?
+        DualRemote { format: "sha1", main: .None }
+    }
+}
+
+test "a revoked mapping after GitHub success prevents a Tangled push" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let env = dual_test_env(root)?
+        provide { std.sys.Env.Fixed(move env), FilePush(root), RevokeDuringProbe(root) } {
+            let file = push_fixture(root)?
+            let result = fixture_push(file, "$root/projects/source", false)?
+            assert result.github == .Pushed && result.tangled == .RoutesChanged
+            assert ref_map(root, "tangled.git")?.is_empty()
+        }
+    }
+}
+
+// Simulate another terminal committing and fetching while GitHub replies.
+layer AdvanceDuringPush(root: str): PushTransport needs { std.sys.Process, PushTransport } {
+    fn send(stage: str, host: PushHost, url: str, account: str, tip: str) -> str fails { BackupError } {
+        let response = PushTransport.send(stage, host, url, account, tip)?
+        if host == .Github {
+            let _ = local_git(root, "projects/source", ["commit", "--allow-empty", "-m", "later"]) ?? fail .Source
+            let _ = git_text("$root/projects/source", ["update-ref", "refs/remotes/origin/main", "main"])?
+        }
+        response
+    }
+}
+
+fn push_fixture(root: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { BackupError, std.sys.IoError, CommandError } {
+    let file = dual_fixture(root)?
+    let dir = "$root/private"
+    let config = dual_config(dir, file)?
+    let path = "$root/projects/source"
+    let _ = git_text(path, ["update-ref", "refs/remotes/origin/main", "main"])?
+    let _ = local_git(root, "projects/source", ["commit", "--allow-empty", "-m", "next"])?
+    for host in ["origin", "tangled"] {
+        let _ = local_git(root, ".", ["init", "--template=", "--bare", "-b", "main", "$host.git"])?
+    }
+    provide { FixtureKnot("sha1", .None) } {
+        if setup_dual(dir, config.account, config.repositories[0], true)? != .Configured { fail .InvalidStore }
+    }
+    file
+}
+
+fn fixture_push(file: str, path: str, dry: bool) -> PushReport
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+        std.sys.Stdio.CaptureControl, PushTransport, DualAccess }
+    fails { BackupError } {
+    std.sys.Stdio.Capture.clear_stdout()
+    let code = push_checkout(file, path, dry)
+    let out = std.sys.Stdio.Capture.stdout_text() ?? fail .Source
+    if out.contains("fixture") || out.contains("did:") || out.contains("https") || out.contains(path) {
+        fail .UnsafePath
+    }
+    let report = std.json.decode<PushReport>(out) ?? fail .Source
+    let success = dry || (push_succeeded(report.github) && push_succeeded(report.tangled)
+        && report.origin_tracking_updated)
+    if report.dry_run != dry || code != (if success { 0 } else { 2 }) { fail .Source }
+    report
+}
+
+test "developer push previews offline, updates both main branches and refreshes origin without fetching" {
+    provide { BatchHost, FixtureKnot("sha1", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let env = dual_test_env(root)?
+        provide { std.sys.Env.Fixed(move env), FilePush(root) } {
+            let file = push_fixture(root)?
+            let path = "$root/projects/source"
+            let before = ref_map(root, "projects/source")?
+            let config = read_state_file("$path/.git/config")?
+            let preview = fixture_push(file, path, true)?
+            assert preview.github == .Planned && preview.tangled == .Planned
+            assert ref_map(root, "projects/source")? == before
+            assert ref_map(root, "origin.git")?.is_empty() && ref_map(root, "tangled.git")?.is_empty()
+            let tip = git_text(path, ["rev-parse", "main"])?.trim()
+            let result = fixture_push(file, path, false)?
+            assert result.github == .Pushed && result.tangled == .Pushed && result.origin_tracking_updated
+            for host in ["origin", "tangled"] {
+                assert ref_map(root, "$host.git")? == "refs/heads/main $tip\n"
+                verify_objects("$root/$host.git")?
+            }
+            assert git_text(path, ["rev-parse", "origin/main"])? == "$tip\n"
+            assert read_state_file("$path/.git/config")? == config
+            assert std.sys.Fs.list("$root/private")?.len() == 2
+            let again = fixture_push(file, path, false)?
+            assert again.github == .UpToDate && again.tangled == .UpToDate
+            let _ = local_git(root, ".", ["clone", "--bare", "--no-local", "tangled.git", "restored.git"])?
+            assert git_text("$root/restored.git", ["show", "main:sample.txt"])? == "original\n"
+            let _ = local_git(root, "projects/source", ["commit", "--allow-empty", "-m", "advance"])?
+            let next = fixture_push(file, path, false)?
+            assert next.github == .Pushed && next.tangled == .Pushed
+            assert ref_map(root, "origin.git")? == ref_map(root, "tangled.git")?
+        }
+    }
+}
+
+test "GitHub failure skips Tangled and a partial success can be retried independently" {
+    provide { BatchHost, FixtureKnot("sha1", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let env = dual_test_env(root)?
+        provide { std.sys.Env.Fixed(move env), FilePush(root) } {
+            let file = push_fixture(root)?
+            let path = "$root/projects/source"
+            let before = git_text(path, ["rev-parse", "origin/main"])?
+            std.sys.Fs.rename("$root/origin.git", "$root/away")?
+            let blocked = fixture_push(file, path, false)?
+            assert blocked.github == .Unconfirmed && blocked.tangled == .Skipped
+            assert git_text(path, ["rev-parse", "origin/main"])? == before
+            assert ref_map(root, "tangled.git")?.is_empty()
+            std.sys.Fs.rename("$root/away", "$root/origin.git")?
+            std.sys.Fs.rename("$root/tangled.git", "$root/away")?
+            let partial = fixture_push(file, path, false)?
+            assert partial.github == .Pushed && partial.tangled == .Unconfirmed && partial.origin_tracking_updated
+            let accepted = ref_map(root, "origin.git")?
+            assert !accepted.is_empty()
+            std.sys.Fs.rename("$root/away", "$root/tangled.git")?
+            let recovered = fixture_push(file, path, false)?
+            assert recovered.github == .UpToDate && recovered.tangled == .Pushed
+            assert ref_map(root, "origin.git")? == accepted && ref_map(root, "tangled.git")? == accepted
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "push pins one commit and preserves a concurrent origin tracking update" {
+    provide { BatchHost, FixtureKnot("sha1", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let env = dual_test_env(root)?
+        provide { std.sys.Env.Fixed(move env), FilePush(root), AdvanceDuringPush(root) } {
+            let file = push_fixture(root)?
+            let path = "$root/projects/source"
+            let tip = git_text(path, ["rev-parse", "main"])?
+            let result = fixture_push(file, path, false)?
+            assert result.github == .Pushed && result.tangled == .Pushed
+            assert !result.origin_tracking_updated
+            assert git_text("$root/origin.git", ["rev-parse", "main"])? == tip
+            assert git_text("$root/tangled.git", ["rev-parse", "main"])? == tip
+            let later = git_text(path, ["rev-parse", "main"])?
+            assert later != tip && git_text(path, ["rev-parse", "origin/main"])? == later
+        }
+    }
+}
+
+test "Tangled checks and non-fast-forward rejection preserve divergent history" {
+    provide { BatchHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let env = dual_test_env(root)?
+        provide { std.sys.Env.Fixed(move env), FilePush(root) } {
+            let file = push_fixture(root)?
+            let path = "$root/projects/source"
+            let _ = local_git(root, "projects/source", ["switch", "release/one"])?
+            let _ = local_git(root, "projects/source", ["commit", "--allow-empty", "-m", "different"])?
+            let _ = local_git(root, "projects/source", ["push", "$root/tangled.git", "HEAD:refs/heads/main"])?
+            let _ = local_git(root, "projects/source", ["switch", "main"])?
+            let different = git_text("$root/tangled.git", ["rev-parse", "main"])?.trim()
+            provide { FixtureKnot("offline", .None) } {
+                assert fixture_push(file, path, false)?.tangled == .AccessFailed
+            }
+            provide { FixtureKnot("sha256", .None) } {
+                assert fixture_push(file, path, false)?.tangled == .FormatMismatch
+            }
+            provide { FixtureKnot("sha1", .Some(different.clone())) } {
+                assert fixture_push(file, path, false)?.tangled == .HistoryMismatch
+            }
+            // Even if the preflight missed a racing writer, Git must refuse.
+            provide { FixtureKnot("sha1", .None) } {
+                assert fixture_push(file, path, false)?.tangled == .Unconfirmed
+            }
+            assert git_text("$root/tangled.git", ["rev-parse", "main"])? == "$different\n"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "developer transports isolate authentication and reject unexpected targets and replies" {
+    let env = dual_test_env("/fixture")?
+    provide { std.sys.Env.Fixed(move env) } {
+        let target = "https://knot1.tangled.sh/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+        let account = "fixture.example"
+        let ssh = push_command("/stage", .Github, "git@github.com:fixture/alpha.git", account)?
+        let ssh_env = ssh.env ?? []
+        assert ssh_env.contains("GIT_ALLOW_PROTOCOL=ssh") && ssh_env.contains("GIT_TERMINAL_PROMPT=0")
+        assert !ssh_env.contains("TANGLED_USER=$account")
+        let knot = push_command("/stage", .Tangled, target, account)?
+        let knot_env = knot.env ?? []
+        assert knot_env.contains("GIT_ALLOW_PROTOCOL=https") && knot_env.contains("TANGLED_USER=$account")
+        assert knot.args.contains("http.followRedirects=false") && knot.args.contains("http.sslVerify=true")
+        assert knot.timeout_ns > 0 && knot.cwd == "/stage"
+        for arg in knot.args { assert !arg.contains("did:") && !arg.contains(account) }
+        let https = push_command("/stage", .Github, "https://github.com/fixture/alpha", account)?
+        assert (https.env ?? []).contains("GIT_ALLOW_PROTOCOL=https")
+        assert (try push_command("/stage", .Github, target, account)).is_err()
+        assert (try push_command("/stage", .Tangled, "file:///unsafe", account)).is_err()
+        assert (try push_command("/stage", .Tangled, target, "bad;command")).is_err()
+    }
+    let tip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let ok = "To fixture\n=\t$tip:refs/heads/main\t[up to date]\nDone\n"
+    for bad in [ok.replace("main", "other"), ok.replace("=", "+"), ok.replace(tip, "other"),
+                ok.replace("Done", "missing"), "$ok$ok", ""] {
+        assert push_result(bad, tip) == .Unconfirmed
+    }
+}
+
+test "developer push refuses invalid scope, other branches, unverified targets and route drift" {
+    provide { BatchHost, FixtureKnot("sha1", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let env = dual_test_env(root)?
+        provide { std.sys.Env.Fixed(move env), FilePush(root) } {
+            let file = push_fixture(root)?
+            let path = "$root/projects/source"
+            assert run_push(["push", "--force"]) == 3
+            assert run_push(["push", "--config"]) == 3
+            assert run_push(["push", "--dry-run", "--dry-run"]) == 3
+            assert run_push(["push", "other"]) == 3
+            assert push_checkout(file, "$root/projects", false) == 3
+            let lock = batch_lock("$root/private")?
+            assert push_checkout(file, path, false) == 4
+            std.sys.Fs.close_quiet(move lock)
+            let _ = git_text(path, ["symbolic-ref", "HEAD", "refs/heads/release/one"])?
+            assert push_checkout(file, path, false) == 3
+            let _ = git_text(path, ["symbolic-ref", "HEAD", "refs/heads/main"])?
+            std.sys.Fs.remove(file)?
+            write_dual_file(file, dual_example(root).replace("true", "false"))?
+            assert push_checkout(file, path, false) == 3
+            std.sys.Fs.remove(file)?
+            write_dual_file(file, dual_example(root))?
+            let _ = git_text(path, ["config", "--add", "remote.tangled.pushurl", "https://canary@example.invalid/"])?
+            assert push_checkout(file, path, false) == 3
+            assert ref_map(root, "origin.git")?.is_empty() && ref_map(root, "tangled.git")?.is_empty()
+            let errors = std.sys.Stdio.Capture.stderr_text()?
+            assert !errors.contains("canary") && !errors.contains(root) && !errors.contains("fixture")
+        }
+    }
+}

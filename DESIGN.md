@@ -2,7 +2,7 @@
 
 The homelab's existing Git repositories are the source of truth. Discovery,
 snapshot capture, replication between local stores and recovery work offline.
-All provider writes remain disabled.
+Provider writes require an explicit developer push. Scheduled jobs stay local.
 
 ## What survives a bad sync?
 
@@ -88,6 +88,21 @@ attempt can reuse an identical file. Never overwrite a different one.
 Git's `branch.main.pushRemote` selects `both` while `branch.main.remote`
 stays on `origin`. The two pushes are independent. Removing a mapping
 from JSON does not revoke an installed route. Remove its local include.
+
+The [developer push command](src/dual/push.blood) locks the private
+configuration directory and requires an independently confirmed mapping.
+The [sender](src/dual/push_git.blood) uses a disposable bare repository
+with read access to the checkout's object database. This isolates Git from
+checkout hooks, extra refspecs and URL rewriting. Only the captured commit
+and `refs/heads/main` are passed to each push. The command accepts Git's
+porcelain acknowledgement for that ref. An interrupted or ambiguous
+response leaves that host unconfirmed.
+
+Only GitHub success permits a compare-and-swap update of `origin/main`.
+A concurrent tracking change is preserved and reported. Tangled requires
+the existing access probe and a route recheck. The probe cannot establish
+privacy. The two operations are independent and a retry captures the
+current local tip. Neither path authorizes unattended replication.
 
 ### Private Tangled discovery experiment
 

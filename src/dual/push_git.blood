@@ -1,0 +1,69 @@
+namespace chromie
+
+@derive(Copy, Eq)
+enum PushHost { Github, Tangled }
+
+service PushTransport {
+    fn send(stage: str, host: PushHost, url: str, account: str, tip: str) -> str fails { BackupError };
+}
+
+// Push only from a disposable bare repository. The checkout supplies objects,
+// never hooks, URL rewrites, credentials, extra push refspecs or mirror mode.
+fn push_command(stage: str, host: PushHost, url: str, account: str)
+    -> std.sys.Command needs { std.sys.Env } fails { BackupError } {
+    let home = std.sys.Env.var("HOME") ?? fail .Source
+    if !normalized_root(home) || !dual_handle(account) { fail .Source }
+    let cmd = backup_command(stage, [])
+    let env: std.Vec<str> = [
+        "PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_DIR=.", "HOME=$stage",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/bin/false", "GIT_NO_REPLACE_OBJECTS=1",
+        "GIT_NO_LAZY_FETCH=1", "CHROMIE_URL=$url",
+    ]
+    if host == .Github { let _ = github_name(url)? }
+    else if destination_did(url).is_none() { fail .Source }
+    if url.starts_with("https://") {
+        env.push("GIT_ALLOW_PROTOCOL=https")
+        env.push("CHROMIE_LOGIN_HOME=$home")
+        for setting in ["http.sslVerify=true", "http.followRedirects=false", "http.proxy="] {
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, setting)
+        }
+        // Git exchanges credentials directly with the selected helper. Only
+        // the GitHub helper consults the developer's normal Git credentials.
+        let helper = if host == .Tangled {
+            env.push("TANGLED_USER=$account")
+            r#"credential.https://knot1.tangled.sh.helper=!f() { export HOME="$CHROMIE_LOGIN_HOME"; exec /usr/local/bin/tangled git credential "$1" 2>/dev/null; }; f"#
+        } else {
+            r#"credential.https://github.com.helper=!f() { test "$1" = get || return 0; unset GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT; export HOME="$CHROMIE_LOGIN_HOME"; exec /usr/bin/git credential fill 2>/dev/null; }; f"#
+        }
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, helper)
+    } else {
+        env.push("GIT_ALLOW_PROTOCOL=ssh")
+        env.push("GIT_SSH_COMMAND=/usr/bin/ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ForwardAgent=no -o ConnectTimeout=15")
+        if std.sys.Env.var("SSH_AUTH_SOCK") is .Some(socket) { env.push("SSH_AUTH_SOCK=$socket") }
+    }
+    cmd.env = .Some(env)
+    let remote = if host == .Github { "origin" } else { "tangled" }
+    std.sys.arg(mut cmd, "--config-env=remote.$remote.url=CHROMIE_URL")
+    cmd
+}
+
+fn send_main(mut cmd: std.sys.Command, host: PushHost, tip: str)
+    -> str needs { std.sys.Process } fails { BackupError } {
+    if !valid_oid(tip) { fail .Source }
+    let remote = if host == .Github { "origin" } else { "tangled" }
+    for arg in ["push", "--porcelain", "--no-force", "--no-follow-tags", "--recurse-submodules=no",
+                "--no-signed", "--", remote, "$tip:refs/heads/main"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    run_text(cmd, 65_536) ?? fail .Push
+}
+
+layer DeveloperPush: PushTransport needs { std.sys.Env, std.sys.Process } {
+    fn send(stage: str, host: PushHost, url: str, account: str, tip: str) -> str fails { BackupError } {
+        let cmd = push_command(stage, host, url, account)?
+        send_main(mut cmd, host, tip)?
+    }
+}

@@ -1,0 +1,168 @@
+namespace chromie
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+enum PushResult {
+    Planned, Skipped, Pushed, UpToDate, Unconfirmed, AccessFailed, FormatMismatch,
+    HistoryMismatch, RoutesChanged,
+}
+
+@derive(std.Json, Copy)
+struct PushReport {
+    dry_run: bool,
+    github: PushResult = .Skipped,
+    tangled: PushResult = .Skipped,
+    origin_tracking_updated: bool = false,
+}
+
+struct PushPlan {
+    repo: DualMapping,
+    account: str,
+    origin: str,
+    tip: str,
+    format: str,
+    tracking: str,
+}
+
+fn push_root() -> str needs { std.sys.Fs } fails { BackupError } {
+    let path = std.sys.Fs.resolve(".") ?? fail .UnsafePath
+    while path != "/" {
+        if marker_kind("$path/.git")?.is_some() { return path }
+        path = std.path.parent(path) ?? fail .UnsafePath
+    }
+    fail .Source
+}
+
+// Allow older hand-configured routes only when a separate private mapping
+// confirms the same destinations and all three effective remotes agree.
+fn push_binding(repo: DualMapping) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { BackupError } {
+    let path = repo.source
+    if !repo.private_verified || !(local_kind(path)? is .Worktree)
+        || git_text(path, ["symbolic-ref", "HEAD"])? != "refs/heads/main\n"
+        || git_text(path, ["config", "--get-all", "branch.main.remote"])? != "origin\n"
+        || git_text(path, ["config", "--get-all", "branch.main.merge"])? != "refs/heads/main\n"
+        || git_text(path, ["config", "--get-all", "branch.main.pushRemote"])? != "both\n"
+        || git_text(path, ["rev-parse", "--symbolic-full-name", "main@{upstream}"])? != "refs/remotes/origin/main\n" {
+        fail .Source
+    }
+    let origin = github_origin(path)?
+    if github_name(origin)? != repo.github
+        || git_text(path, ["config", "--get-all", "remote.origin.url"])? != "$origin\n"
+        || !dual_routes(path, origin, repo.destination, true) { fail .Source }
+    origin
+}
+
+fn push_plan(repo: DualMapping, account: str) -> PushPlan
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { BackupError } {
+    let path = repo.source
+    let origin = push_binding(repo)?
+    let tip = git_text(path, ["rev-parse", "--verify", "refs/heads/main^{commit}"])?.trim()
+    let tracking = git_text(path, ["for-each-ref", "--format=%(objectname)%(symref)", "refs/remotes/origin/main"])?.trim()
+    if !valid_oid(tip) || !valid_oid(tracking) || !is_ancestor(path, tracking, tip)? { fail .Frozen }
+    PushPlan { repo: repo.clone(), account: account.clone(), origin, tip, tracking, format: repo_format(path, false)? }
+}
+
+// Only accept one explicit porcelain status for the pinned ref. Suppress all
+// diagnostics, including any server-provided text from a rejected push.
+fn push_result(reply: str, tip: str) -> PushResult {
+    let lines = reply.lines()
+    if lines.len() != 3 || !lines[0].starts_with("To ") || lines[2] != "Done" { return .Unconfirmed }
+    let fields = lines[1].split("\t")
+    if fields.len() != 3 || fields[1] != "$tip:refs/heads/main" { return .Unconfirmed }
+    match fields[0] {
+        " " | "*" => .Pushed,
+        "=" => .UpToDate,
+        _ => .Unconfirmed,
+    }
+}
+
+fn send_host(stage: str, plan: PushPlan, host: PushHost) -> PushResult needs { PushTransport } {
+    let url = if host == .Github { plan.origin } else { plan.repo.destination }
+    let reply = PushTransport.send(stage, host, url, plan.account, plan.tip) ?? return .Unconfirmed
+    push_result(reply, plan.tip)
+}
+
+fn push_succeeded(result: PushResult) -> bool {
+    result is .Pushed | .UpToDate
+}
+
+fn push_secondary(file: str, dir: str, stage: str, plan: PushPlan)
+    -> PushResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, DualAccess, PushTransport } {
+    let remote = DualAccess.inspect(dir, plan.account, plan.repo.destination) ?? return .AccessFailed
+    if remote.format != plan.format { return .FormatMismatch }
+    if remote.main is .Some(oid) {
+        if !(is_ancestor(stage, oid, plan.tip) ?? false) { return .HistoryMismatch }
+    }
+    // Editors need not honor the batch lock. A revoked mapping stops the second push.
+    let current = dual_config(dir, file) ?? return .RoutesChanged
+    if current.account != plan.account || !current.repositories.contains(plan.repo)
+        || (push_binding(plan.repo) ?? return .RoutesChanged) != plan.origin { return .RoutesChanged }
+    send_host(stage, plan, .Tangled)
+}
+
+fn execute_push(file: str, dir: str, plan: PushPlan) -> PushReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, DualAccess, PushTransport }
+    fails { BackupError } {
+    let stage = "$dir/.push-${std.sys.Clock.wall().ns}"
+    std.sys.Fs.create_dir_mode(stage, 0o700) ?? fail .Storage
+    defer discard_stage(stage)?
+    init_bare(stage, plan.format)?
+    write_dual_file("$stage/objects/info/alternates", "${plan.repo.source}/.git/objects\n")?
+    let report = PushReport { dry_run: false, github: send_host(stage, plan, .Github) }
+    if !push_succeeded(report.github) { return report }
+    // Only GitHub can advance origin/main. A concurrent fetch wins the race.
+    report.origin_tracking_updated = (try git_text(plan.repo.source, [
+        "update-ref", "--no-deref", "refs/remotes/origin/main", plan.tip.clone(), plan.tracking.clone(),
+    ])).is_ok()
+    report.tangled = push_secondary(file, dir, stage, plan)
+    report
+}
+
+fn push_checkout(file: str, path: str, dry_run: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, DualAccess, PushTransport } {
+    let dir = std.path.parent(file) ?? return fatal("invalid push config directory")
+    let lock = try { batch_lock(dir)? } catch {
+        err => {
+            if err == .Busy { std.sys.Stdio.eprintln("chromie: dual push directory busy"); return 4 }
+            return fatal("cannot lock private push config directory")
+        },
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let config = dual_config(dir, file) ?? return fatal("invalid or unreadable private dual push config")
+    for repo in config.repositories {
+        if repo.source != path { continue }
+        if !repo.private_verified { return fatal("confirm private destination before pushing") }
+        let plan = push_plan(repo, config.account) ?? return fatal("check main, upstream history and dual push routes")
+        if dry_run {
+            return print_line(std.json.encode(PushReport { dry_run: true, github: .Planned, tangled: .Planned }))
+        }
+        let report = execute_push(file, dir, plan) ?? return fatal("push incomplete, check both hosts before retrying")
+        if print_line(std.json.encode(report)) != 0 { return 3 }
+        return if push_succeeded(report.github) && push_succeeded(report.tangled)
+            && report.origin_tracking_updated { 0 } else { 2 }
+    }
+    fatal("no private mapping for this checkout")
+}
+
+fn run_push(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, DualAccess, PushTransport } {
+    let usage = "usage: chromie push [--config FILE] [--dry-run]"
+    if args.len == 2 && args[1] == "--help" { return print_line(usage) }
+    let input: Option<str> = .None
+    let dry_run = false
+    let i: u64 = 1
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        if arg == "--dry-run" && !dry_run { dry_run = true }
+        else if arg == "--config" && input.is_none() && i < args.len && !args[i].starts_with("-") && !args[i].is_empty() {
+            input = .Some(args[i].clone())
+            i += 1
+        } else { return fatal(usage) }
+    }
+    let home = std.sys.Env.var("HOME") ?? return fatal("missing home directory")
+    let file = dual_path(input ?? "$home/.config/chromie/dual-push.json") ?? return fatal("invalid push config path")
+    let root = push_root() ?? return fatal("run inside a mapped checkout on main")
+    push_checkout(file, root, dry_run)
+}
