@@ -5,6 +5,32 @@ GitHub inventory and fetch are optional and parked. Provider testing
 requires separate authorization. Review [the design](DESIGN.md) first.
 Use synthetic data and disposable local repositories for development.
 
+## Planned dual-push setup on a new machine
+
+On a new machine, the goal is to clone from GitHub, sign in to Tangled and run
+`chromie setup ~/projects --depth 2` without copying a private mapping
+file or looking up repository DIDs by hand. The commands below are proposed.
+
+1. **Tangled CLI contribution.** Propose a private listing command upstream.
+   Have `tangled repo list --private --template json` use the OAuth session to return
+   repository DIDs, owners, names, knots and visibility. Track
+   [private lookup](https://tangled.org/tangled.org/core/issues/5009) and
+   [declaration privacy](https://tangled.org/tangled.org/core/issues/5008).
+2. **Chromie setup.** Develop against synthetic CLI responses while upstream
+   work proceeds. Scan the selected directory or current directory to the
+   requested depth. Suggest unique matches within the selected accounts.
+   Show existing routes, missing destinations and conflicts. Require
+   confirmation of each new pairing and verify ownership, privacy, effective
+   URLs, object format and ancestry before configuring Git. Never create
+   a destination or push during setup.
+3. **Chromie status.** Report tracking information separately from verified
+   GitHub and Tangled tips. Distinguish a stale `origin/main` after a push
+   through `both` from a partial push, divergence or an unavailable host.
+4. **Recovery.** Test fresh clones under different paths on Linux and macOS.
+   Detect missing Git includes and rebuild confirmed routes from discovery.
+   Preserve existing routes when discovery is incomplete. Keep explicit
+   mappings available for renamed or ambiguous repositories.
+
 ## Local sources to private Tangled repositories
 
 - **Local discovery implemented.** [Scan tests](tests/local/scan_tests.blood) cover

@@ -66,8 +66,14 @@ settings. Chromie checks routes during setup, not during later pushes.
 After setup, plain `git push` on `main` sends that branch to GitHub and
 Tangled. Pulls still use GitHub. Other branches keep their existing behavior.
 Use `git push origin main` or `git push tangled main` for one host. A push to
-two hosts can succeed on just one. Check both before retrying. Fetch from
-`origin` to refresh its tracking ref if Git still reports local commits ahead.
+two hosts can succeed on just one. Check both before retrying.
+
+After both hosts accept a push, your prompt may still say `ahead`. Git
+pushes through `both`, while the prompt compares `main` to the cached
+`origin/main`. Run `git fetch --no-tags origin main` to refresh GitHub's
+tracking ref, then `git status -sb`. This leaves your working tree alone
+and only checks GitHub. Repeating the dual push won't refresh `origin/main`.
+
 To undo setup, run the following inside that checkout with its actual ID.
 
 ```sh
