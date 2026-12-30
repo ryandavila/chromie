@@ -100,6 +100,92 @@ test "dual preview is offline and applying a depth limit only changes selected c
     }
 }
 
+fn dual_test_env(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    let env = std.sys.EnvMap.empty()
+    env = std.sys.EnvMap.set(move env, "HOME", root)?
+    env = std.sys.EnvMap.set(move env, "GIT_CONFIG_GLOBAL", "$root/.gitconfig")?
+    std.sys.EnvMap.set(move env, "GIT_CONFIG_NOSYSTEM", "1")?
+}
+
+test "unrelated global and local rewrites allow preview, installation and retry" {
+    provide { BatchHost, FixtureKnot("sha1", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let state = "$root/private"
+        let config = dual_config(state, dual_fixture(root)?)?
+        let repo = config.repositories[0]
+        let _ = git_text(repo.source, ["config", "url.https://local.invalid/.insteadOf", "https://unused.invalid/"])?
+        let _ = git_text(repo.source, ["remote", "add", "extra", "https://unused.invalid/other"])?
+        std.sys.write_text("$root/.gitconfig", r#"[url "https://elsewhere.invalid/"]
+    insteadOf = git@github.com:someone-else/
+    pushInsteadOf = https://knot1.tangled.sh/did:plc:bbbb
+"#)?
+        let env = dual_test_env(root)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let before = read_state_file("${repo.source}/.git/config")?
+            assert setup_dual(state, config.account, repo, false)? == .Ready
+            assert read_state_file("${repo.source}/.git/config")? == before
+            assert setup_dual(state, config.account, repo, true)? == .Configured
+            assert setup_dual(state, config.account, repo, true)? == .AlreadyConfigured
+            std.sys.write_text("$root/.gitconfig", "[url \"https://other.invalid/\"]\n    pushInsteadOf = https://knot1.tangled.sh/\n")?
+            assert setup_dual(state, config.account, repo, false)? == .Conflict
+        }
+    }
+}
+
+test "inherited redirects and remote overrides block setup before access without leaking URLs" {
+    provide { BatchHost, FixtureKnot("offline", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let file = dual_fixture(root)?
+        let path = "$root/projects/source"
+        let before = read_state_file("$path/.git/config")?
+        let env = dual_test_env(root)?
+        provide { std.sys.Env.Fixed(move env) } {
+            for setting in [
+                "insteadOf = git@github.com:", "pushInsteadOf = git@github.com:fixture/",
+                "insteadOf = https://knot1.tangled.sh/", "pushInsteadOf = https://knot1.tangled.sh/",
+                "insteadOf = git@github.com:fixture/\n[remote \"origin\"]\n    pushurl = https://other.invalid/",
+                "insteadOf = unused:\n[branch \"main\"]\n    pushRemote = other",
+            ] {
+                std.sys.write_text("$root/.gitconfig", "[url \"https://canary@example.invalid/\"]\n    $setting\n")?
+                for flag in ["--dry-run", "--apply"] {
+                    assert run_dual(["setup-dual-push", path.clone(), "--config", file.clone(), flag.clone()]) == 2
+                    let out = std.sys.Stdio.Capture.stdout_text()?
+                    assert !out.contains("canary") && !out.contains("fixture") && !out.contains("did:")
+                    assert std.json.decode<DualReport>(out)?.repositories[0].action == .Conflict
+                    assert std.sys.Stdio.Capture.stderr_text()? == ""
+                    std.sys.Stdio.Capture.clear_stdout()
+                }
+            }
+        }
+        assert read_state_file("$path/.git/config")? == before
+        assert !std.sys.Fs.exists("$root/private/dual-1.gitconfig")?
+    }
+}
+
+test "a local rewrite cannot supply a replacement GitHub identity or redirect Tangled" {
+    provide { BatchHost, FixtureKnot("offline", .None) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let state = "$root/private"
+        let config = dual_config(state, dual_fixture(root)?)?
+        let repo = config.repositories[0]
+        let env = dual_test_env(root)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let _ = git_text(repo.source, ["config", "url.https://github.com/.insteadOf", "git@github.com:"])?
+            assert setup_dual(state, config.account, repo, true)? == .Conflict
+            let _ = git_text(repo.source, ["config", "--unset", "url.https://github.com/.insteadOf"])?
+            let _ = git_text(repo.source, ["config", "url.https://other.invalid/.pushInsteadOf", "https://knot1.tangled.sh/"])?
+            assert setup_dual(state, config.account, repo, true)? == .Conflict
+        }
+        assert !std.sys.Fs.exists("$state/dual-1.gitconfig")?
+    }
+}
+
 test "bulk config rejects duplicates, unknown fields and unsafe destinations before any write" {
     provide { BatchHost, FixtureKnot("sha1", .None) } {
         let dir = std.r#test.TempDir.new()?

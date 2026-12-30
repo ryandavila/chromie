@@ -58,6 +58,11 @@ pointing to `dual-ID.gitconfig` beside your mapping. Keep this file private
 and in place. Existing managed settings are recognized on rerun. Conflicting
 settings require review. Unlisted and out-of-scope repositories stay untouched.
 
+Git URL rewrites are fine when the effective fetch and push URLs for
+`origin`, `both` and `tangled` still match exactly. A redirect reports
+`conflict` or `origin_mismatch`. Rerun the preview after changing Git
+settings. Chromie checks routes during setup, not during later pushes.
+
 After setup, plain `git push` on `main` sends that branch to GitHub and
 Tangled. Pulls still use GitHub. Other branches keep their existing behavior.
 Use `git push origin main` or `git push tangled main` for one host. A push to

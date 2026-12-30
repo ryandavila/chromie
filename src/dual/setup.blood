@@ -1,34 +1,61 @@
 namespace chromie
 
-// Actual pushes also see system and user routing rules. Ask Git only for
-// relevant key names and scopes. Keep credentials and values out of the result.
-fn dual_routes(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+// Keep inherited remote and branch overrides blocked. Let Git apply its own
+// insteadOf and pushInsteadOf rules with the developer's configuration.
+fn dual_routes(path: str, origin: str, target: str, included: bool) -> bool
+    needs { std.sys.Env, std.sys.Process } {
     let home = std.sys.Env.var("HOME") ?? return false
     let cmd = backup_command(path, [
         "config", "--name-only", "--show-scope", "--get-regexp",
-        r#"^(remote\.(origin|both|tangled)\.|branch\.main\.(pushremote|remote|merge)$|remote\.pushdefault$|url\..*\.(insteadof|pushinsteadof)$)"#,
+        r#"^(remote\.(origin|both|tangled)\.|branch\.main\.(pushremote|remote|merge)$|remote\.pushdefault$)"#,
     ])
     let env: std.Vec<str> = ["HOME=$home", "PATH=/usr/bin:/bin", "LC_ALL=C",
-        "GIT_ALLOW_PROTOCOL=file", "GIT_TERMINAL_PROMPT=0"]
+        "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1"]
     for key in ["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] {
         if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
     }
-    cmd.env = .Some(env)
+    cmd.env = .Some(env.clone())
     let names = run_text(cmd, 65_536) ?? return false
     for name in names.lines() {
         if !name.starts_with("local\t") { return false }
     }
-    true
+    // Git 2.43's get-url ignores command-only remotes. The verbose listing
+    // expands them offline, including the explicit push URLs on "both".
+    if !included {
+        env.push("GIT_CONFIG_COUNT=4")
+        for entry in [
+            "KEY_0=remote.both.url", "VALUE_0=$origin",
+            "KEY_1=remote.both.pushurl", "VALUE_1=$origin",
+            "KEY_2=remote.both.pushurl", "VALUE_2=$target",
+            "KEY_3=remote.tangled.url", "VALUE_3=$target",
+        ] { env.push("GIT_CONFIG_$entry") }
+    }
+    let routes = backup_command(path, ["remote", "-v"])
+    routes.env = .Some(env)
+    let listing = run_text(routes, 65_536) ?? return false
+    let selected = std.Vec.new<str>()
+    for line in listing.split("\n") {
+        if line.starts_with("both\t") || line.starts_with("origin\t") || line.starts_with("tangled\t") {
+            selected.push(line.clone())
+        }
+    }
+    selected == [
+        "both\t$origin (fetch)", "both\t$origin (push)", "both\t$target (push)",
+        "origin\t$origin (fetch)", "origin\t$origin (push)",
+        "tangled\t$target (fetch)", "tangled\t$target (push)",
+    ]
 }
 
 // Only one local include is installed. Leave existing routes, user helpers
 // and upstream choices alone when they might conflict with this setup.
 fn dual_state(repo: DualMapping, origin: str, file: str, text: str) -> DualAction
-    needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { BackupError } {
     let path = repo.source
     let config = "$path/.git/config"
     if marker_kind(config)? != .Some(.File) || marker_kind("$config.lock")?.is_some() { return .Conflict }
-    if git_text(path, ["config", "--get-all", "branch.main.remote"])? != "origin\n"
+    // A local rewrite must not supply the expected GitHub URL itself.
+    if git_text(path, ["config", "--get-all", "remote.origin.url"])? != "$origin\n"
+        || git_text(path, ["config", "--get-all", "branch.main.remote"])? != "origin\n"
         || git_text(path, ["config", "--get-all", "branch.main.merge"])? != "refs/heads/main\n" {
         return .Conflict
     }
@@ -45,22 +72,19 @@ fn dual_state(repo: DualMapping, origin: str, file: str, text: str) -> DualActio
             }
             included = true
         }
-        if k.starts_with("includeif.") || k.starts_with("url.") || k.starts_with("remote.both.")
+        if k.starts_with("includeif.") || k.starts_with("remote.both.")
             || k.starts_with("remote.tangled.") || k == "branch.main.pushremote"
             || k == "remote.pushdefault" || k == "extensions.worktreeconfig"
             || k.starts_with("credential.") || k.starts_with("http.") { return .Conflict }
     }
+    if !dual_routes(path, origin, repo.destination, included) { return .Conflict }
     if !included { return .Ready }
-    if git_text(path, ["remote", "get-url", "--push", "--all", "both"])? != "$origin\n${repo.destination}\n"
-        || git_text(path, ["remote", "get-url", "--push", "--all", "tangled"])? != "${repo.destination}\n"
-        || git_text(path, ["config", "--get-all", "branch.main.pushRemote"])? != "both\n" {
-        return .Conflict
-    }
+    if git_text(path, ["config", "--get-all", "branch.main.pushRemote"])? != "both\n" { return .Conflict }
     .AlreadyConfigured
 }
 
 fn install_dual(repo: DualMapping, origin: str, file: str, text: str)
-    needs { std.sys.Fs, std.sys.Process } fails { BackupError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { BackupError } {
     if marker_kind(file)?.is_none() {
         let dir = std.path.parent(file) ?? fail .UnsafePath
         write_dual_file(file, text)?
@@ -80,7 +104,6 @@ fn setup_dual(dir: str, account: str, repo: DualMapping, apply: bool) -> DualAct
     let path = repo.source
     let origin = github_origin(path) ?? return .OriginMismatch
     if github_name(origin)? != repo.github { return .OriginMismatch }
-    if !dual_routes(path) { return .Conflict }
     let file = "$dir/dual-${repo.id}.gitconfig"
     let text = dual_settings(origin, repo.destination, account)
     let state = dual_state(repo, origin, file, text)?
@@ -95,7 +118,7 @@ fn setup_dual(dir: str, account: str, repo: DualMapping, apply: bool) -> DualAct
     let fd = std.sys.Fs.open("$path/.git", .ReadNonBlockNoFollow) ?? fail .Storage
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail .Busy
-    if !(local_kind(path)? is .Worktree) || github_origin(path)? != origin || !dual_routes(path)
+    if !(local_kind(path)? is .Worktree) || github_origin(path)? != origin
         || dual_state(repo, origin, file, text)? != .Ready { return .Conflict }
     install_dual(repo, origin, file, text) ?? return .WriteFailed
     .Configured

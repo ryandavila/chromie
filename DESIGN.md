@@ -68,8 +68,12 @@ identity and privacy before any push. Local replicas remain separate.
 The [folder command](src/dual/command.blood) walks trusted directories with
 an explicit depth limit. Its selection is independent of scheduled backups.
 Only an operator-confirmed private destination with an exact path and GitHub
-identity match is eligible. The [installer](src/dual/setup.blood) checks for
-conflicting Git routes and URL rewrites. It leaves global Git settings alone.
+identity match is eligible. The [installer](src/dual/setup.blood) blocks
+inherited remote and branch overrides. It previews the proposed URLs in
+one Git process using temporary config entries. Git applies its own URL
+rewrites in the checkout. The exact fetch and push lists must match the
+original GitHub URL and pinned Tangled destination before and after
+installation. Listings stay in memory. Global settings are unchanged.
 
 During apply, a [read-only probe](src/dual/access.blood) asks Git's HTTPS
 helper for the object format and refs in a disposable bare repository.

@@ -22,7 +22,9 @@ Use synthetic data and disposable local repositories for development.
   [Access tests](tests/dual/access_tests.blood) cover identity, command
   isolation and Git helper listings. A disposable native build configured
   two synthetic checkouts over loopback and recognized them on retry.
-  The drill rejected an inherited URL rewrite. With file-only test remotes,
+  Setup accepts unrelated URL rewrites and rejects redirects of either
+  destination. A homelab dry run with an unrelated global rule reported
+  the mapped checkout ready. With file-only test remotes,
   a plain Git push updated both main branches.
   The production command has no test origin override. Live privacy still
   requires the developer's independent confirmation.
